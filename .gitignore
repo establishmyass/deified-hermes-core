@@ -2,3 +2,5 @@ target/
 node_modules/
 plugins/web/ui/dist/
 plugins/web/hermes-web
+.hermes/
+hermes.toml

@@ -18,6 +18,6 @@ step "ui: install, typecheck, build"
 
 step "e2e: core starts and handshakes every plugin"
 cargo build --workspace
-./target/debug/hermesd --check plugins
+./target/debug/hermesd --check --config hermes.example.toml plugins
 
 printf '\nall checks passed\n'

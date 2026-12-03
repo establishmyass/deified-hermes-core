@@ -40,7 +40,7 @@ JSON-RPC `error`, and the core treats the plugin as failed.
 
 ## Channel methods (channel → core)
 
-Planned for M1/M3. Everything is scoped to the authenticated actor.
+Implemented in M1 (except `identity.*`). Everything is scoped to the authenticated actor.
 
 | Method | Params | Result |
 |---|---|---|
@@ -48,20 +48,36 @@ Planned for M1/M3. Everything is scoped to the authenticated actor.
 | `session.list` | `{workspaceId}` | `{sessions:[…]}` |
 | `turn.submit` | `{sessionId, input:{text}}` | `{turnId}` |
 | `turn.interrupt` | `{turnId}` | `{}` |
-| `events.subscribe` | `{sessionId, afterSeq}` | `{}`, then `event` notifications |
+| `events.subscribe` | `{sessionId, afterSeq}` | stored events after `afterSeq`, then live ones, as `event` notifications; `{}` |
 | `identity.*` | passkey begin/finish, with opaque WebAuthn JSON | defined in M3 |
 
 ### `event` notification (core → channel)
 
 ```json
-{"jsonrpc":"2.0","method":"event","params":{"sessionId":"…","seq":42,"type":"message.delta","data":{"text":"Hel"}}}
+{"jsonrpc":"2.0","method":"event","params":{"sessionId":"…","turnId":"…","seq":42,"type":"tool.result","data":{…},"at":1796292288000}}
 ```
 
-Event types: `turn.started`, `message.delta`, `message.completed`, `tool.call`,
-`tool.result`, `turn.completed`, `turn.failed`, `turn.interrupted`.
-
 `seq` is the event-log sequence number. A channel that reconnects resubscribes with
-the last `seq` it saw.
+the last `seq` it saw. Delta events are streamed live but never stored, so they have
+`"seq": null` and are not replayed; the `message.completed` that follows carries the
+full text.
+
+| Type | Stored | `data` |
+|---|---|---|
+| `turn.started` | yes | `{input:{text}}` |
+| `reasoning.delta` | no | `{text}`: a piece of the model's reasoning |
+| `message.delta` | no | `{text}`: a piece of the answer |
+| `message.completed` | yes | `{text, reasoning, toolCalls:[{id,name,arguments}], model, usage:{input,output}}` |
+| `tool.result` | yes | `{callId, name, content, isError}` |
+| `turn.completed` | yes | `{usage:{input,output}}`: totals for the turn |
+| `turn.failed` | yes | `{error}` |
+| `turn.interrupted` | yes | `{}` |
+
+A session runs one turn at a time: `turn.submit` fails while one is running.
+`turn.interrupt` stops it at once; tool calls it left unanswered are answered with a
+placeholder the next time the transcript is sent to a model.
+
+V1 has a single user, so every call acts as the owner. `identity.*` arrives in M3.
 
 ## Hook methods (core → hook)
 

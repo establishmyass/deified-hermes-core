@@ -1,0 +1,213 @@
+//! Append-only event log and sessions, in SQLite. The log is the source of truth for history.
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA: &str = "
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS sessions (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    turn_id    TEXT NOT NULL,
+    type       TEXT NOT NULL,
+    data       TEXT NOT NULL,
+    at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_by_session ON events(session_id, seq);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+";
+
+/// One entry of the log. `seq` is None for transient events (deltas) that are streamed but never stored.
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub seq: Option<i64>,
+    pub session_id: String,
+    pub turn_id: String,
+    pub kind: String,
+    pub data: Value,
+    pub at: i64,
+}
+
+impl Event {
+    /// The `event` notification params from docs/PROTOCOL.md.
+    pub fn to_wire(&self) -> Value {
+        json!({"sessionId": self.session_id, "seq": self.seq, "turnId": self.turn_id,
+               "type": self.kind, "data": self.data, "at": self.at})
+    }
+}
+
+pub struct Store {
+    // shortcut: one connection behind a mutex, called from async code; fine for one user, move to a pool or spawn_blocking when load grows
+    db: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(db: Connection) -> Result<Self> {
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db: Mutex::new(db) })
+    }
+
+    pub fn create_session(&self, user_id: &str, workspace_id: &str) -> Result<String> {
+        let id = new_id();
+        self.db.lock().unwrap().execute(
+            "INSERT INTO sessions (id, user_id, workspace_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, user_id, workspace_id, now_ms()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_sessions(&self, user_id: &str, workspace_id: &str) -> Result<Vec<Value>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT id, created_at FROM sessions WHERE user_id = ?1 AND workspace_id = ?2 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id, workspace_id], |r| {
+            Ok(json!({"sessionId": r.get::<_, String>(0)?, "createdAt": r.get::<_, i64>(1)?}))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Fails unless the session exists and belongs to `user_id`.
+    pub fn check_session(&self, user_id: &str, session_id: &str) -> Result<()> {
+        let owner: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT user_id FROM sessions WHERE id = ?1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match owner {
+            Some(o) if o == user_id => Ok(()),
+            _ => bail!("no such session"),
+        }
+    }
+
+    /// Stores the event and returns it with its `seq`.
+    pub fn append(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        kind: &str,
+        data: Value,
+    ) -> Result<Event> {
+        let at = now_ms();
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO events (session_id, turn_id, type, data, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, turn_id, kind, data.to_string(), at],
+        )?;
+        Ok(Event {
+            seq: Some(db.last_insert_rowid()),
+            session_id: session_id.into(),
+            turn_id: turn_id.into(),
+            kind: kind.into(),
+            data,
+            at,
+        })
+    }
+
+    /// Highest stored seq in the session, 0 if none.
+    pub fn last_seq(&self, session_id: &str) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+            [session_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn events_after(&self, session_id: &str, after_seq: i64) -> Result<Vec<Event>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT seq, turn_id, type, data, at FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id, after_seq], |r| {
+            let data: String = r.get(3)?;
+            Ok(Event {
+                seq: Some(r.get(0)?),
+                session_id: session_id.into(),
+                turn_id: r.get(1)?,
+                kind: r.get(2)?,
+                data: serde_json::from_str(&data).unwrap_or(Value::Null),
+                at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_is_append_only_and_scoped() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_session("owner", "ws1").unwrap();
+        let b = s.create_session("owner", "ws1").unwrap();
+        let e1 = s
+            .append(&a, "t1", "turn.started", json!({"input": {"text": "hi"}}))
+            .unwrap();
+        s.append(&b, "t2", "turn.started", json!({})).unwrap();
+        let e3 = s.append(&a, "t1", "turn.completed", json!({})).unwrap();
+
+        let all: Vec<_> = s
+            .events_after(&a, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(all, vec![e1.seq, e3.seq]);
+        assert_eq!(s.events_after(&a, e1.seq.unwrap()).unwrap().len(), 1);
+        assert_eq!(
+            s.events_after(&a, 0).unwrap()[0].data["input"]["text"],
+            "hi"
+        );
+
+        assert!(s.check_session("owner", &a).is_ok());
+        assert!(s.check_session("intruder", &a).is_err());
+        assert!(s.check_session("owner", "missing").is_err());
+        assert_eq!(s.list_sessions("owner", "ws1").unwrap().len(), 2);
+
+        let db = s.db.lock().unwrap();
+        assert!(db.execute("UPDATE events SET data = '{}'", []).is_err());
+        assert!(db.execute("DELETE FROM events", []).is_err());
+        assert!(db.execute("INSERT INTO events (session_id, turn_id, type, data, at) VALUES ('nope', 't', 'x', '{}', 0)", []).is_err());
+    }
+}
