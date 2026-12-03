@@ -40,13 +40,12 @@ func (f *fakeCore) answer(m message) (result any, rerr *rpcError, events []strin
 	if m.Method == "events.subscribe" {
 		// Live events can reach the channel before the reply: another stream on the session
 		// keeps the core forwarding it. The stored ones the stream asked for come in the reply.
-		return map[string]any{
-			"events":    []json.RawMessage{json.RawMessage(`{"sessionId":"s1","seq":6,"type":"turn.started","data":{}}`)},
-			"expiresAt": time.Now().Add(ttl).UnixMilli(),
-		}, nil, []string{
+		stored := []json.RawMessage{json.RawMessage(`{"sessionId":"s1","seq":6,"type":"turn.started","data":{}}`)}
+		live := []string{
 			`{"sessionId":"s1","seq":7,"type":"message.completed","data":{}}`,
 			`{"sessionId":"s2","seq":8,"type":"turn.started","data":{}}`,
 		}
+		return map[string]any{"events": stored, "expiresAt": time.Now().Add(ttl).UnixMilli()}, nil, live
 	}
 	return map[string]any{"sessions": []any{}}, nil, nil
 }
