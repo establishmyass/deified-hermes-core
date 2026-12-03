@@ -2,11 +2,12 @@
 
 use crate::manifest::{Kind, Plugin};
 use crate::peer::{Incoming, Peer};
+use crate::sandbox;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 pub const HERMES_PROTOCOL: &str = "hermes/0";
@@ -20,25 +21,19 @@ pub struct PluginProcess {
 }
 
 impl PluginProcess {
-    pub fn spawn(p: &Plugin) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
-        let cmd = &p.manifest.command;
-        let program = if cmd[0].contains('/') {
-            p.dir.join(&cmd[0])
-        } else {
-            cmd[0].clone().into()
-        };
-        // shortcut: env scrubbing only, no sandbox yet; bubblewrap/landlock enforcement lands in M2
-        let mut child = Command::new(&program)
-            .args(&cmd[1..])
-            .current_dir(&p.dir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    /// Starts the plugin in its sandbox. Call from a long-lived thread: bubblewrap's
+    /// --die-with-parent kills the plugin when the thread that spawned it exits.
+    pub fn spawn(
+        p: &Plugin,
+        workspace: Option<&Path>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
+        let mut child = sandbox::command(p, workspace)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("spawning {}", program.display()))?;
+            .context("spawning bwrap")?;
         let (stdin, stdout) = (
             child.stdin.take().expect("piped"),
             child.stdout.take().expect("piped"),

@@ -1,6 +1,10 @@
 # Copy to hermes.toml and adjust.
 data_dir = ".hermes"
 
+# The git repository the agent works in (workspace id "default"). Plugins reach it only
+# through `$WORKSPACE` grants. "." is this checkout, handy for a first try.
+workspace = "."
+
 # A local OpenAI-compatible server (ingine, vLLM, llama.cpp, …).
 [[providers]]
 id = "local"

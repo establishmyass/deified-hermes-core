@@ -157,7 +157,7 @@ async fn req(ch: &Peer, method: &str, params: Value) -> anyhow::Result<Value> {
 }
 
 async fn new_session(ch: &Peer) -> String {
-    let r = req(ch, "session.create", json!({"workspaceId": "ws"}))
+    let r = req(ch, "session.create", json!({"workspaceId": "default"}))
         .await
         .unwrap();
     let sid = r["sessionId"].as_str().unwrap().to_string();
@@ -283,7 +283,7 @@ async fn full_turn_with_tool() {
     assert_eq!(replayed.len(), 5);
 
     // A subscriber that claims to be ahead of the log still gets new live events.
-    let s2 = req(&ch, "session.create", json!({"workspaceId": "ws"}))
+    let s2 = req(&ch, "session.create", json!({"workspaceId": "default"}))
         .await
         .unwrap()["sessionId"]
         .as_str()
@@ -338,6 +338,12 @@ async fn one_turn_at_a_time_and_interrupt() {
     assert_eq!(end.last().unwrap()["type"], "turn.interrupted");
     assert!(
         req(&ch, "turn.interrupt", json!({"turnId": turn}))
+            .await
+            .is_err()
+    );
+
+    assert!(
+        req(&ch, "session.create", json!({"workspaceId": "other"}))
             .await
             .is_err()
     );

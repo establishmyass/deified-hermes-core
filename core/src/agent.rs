@@ -12,6 +12,8 @@ use tokio::task::AbortHandle;
 
 /// V1 has a single user. Identity arrives in M3.
 pub const OWNER: &str = "owner";
+// shortcut: one workspace per hermesd (hermes.toml `workspace`), add ids to the config when V2 needs more
+pub const WORKSPACE: &str = "default";
 const MAX_ROUNDS: usize = 25;
 const SYSTEM_PROMPT: &str =
     "You are Deified Hermes, a coding agent. Use the available tools when they help. Be concise.";

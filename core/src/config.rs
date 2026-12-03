@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// The git repository the agent works in, made absolute; `$WORKSPACE` in plugin manifests.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
     pub providers: Vec<Provider>,
     /// capability -> ordered "provider:model" targets; the first that answers wins.
     pub models: HashMap<String, Vec<String>>,
@@ -49,7 +52,16 @@ impl Config {
     }
 
     pub fn parse(src: &str) -> Result<Self> {
-        let c: Config = toml::from_str(src)?;
+        let mut c: Config = toml::from_str(src)?;
+        if let Some(ws) = &mut c.workspace {
+            *ws = std::fs::canonicalize(&*ws)
+                .with_context(|| format!("workspace {}", ws.display()))?;
+            ensure!(
+                ws.join(".git").exists(),
+                "workspace {} is not a git repository",
+                ws.display()
+            );
+        }
         let mut ids = std::collections::HashSet::new();
         for p in &c.providers {
             ensure!(
@@ -113,5 +125,18 @@ default = ["local:inkblot-2-mini"]
                 "accepted {from} -> {to}"
             );
         }
+    }
+
+    #[test]
+    fn workspace_must_be_a_git_repo() {
+        let dir = std::env::temp_dir().join(format!("hermes-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with = |p: &Path| Config::parse(&format!("workspace = {p:?}\n{OK}"));
+        assert!(with(&dir).is_err());
+        assert!(with(&dir.join("missing")).is_err());
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let ws = with(&dir.join(".git/..")).unwrap().workspace.unwrap();
+        assert_eq!(ws, dir.canonicalize().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
