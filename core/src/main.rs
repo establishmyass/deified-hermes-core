@@ -1,12 +1,19 @@
-mod manifest;
-mod rpc;
-
 use anyhow::{Context, Result, bail};
+use hermes_core::agent::Agent;
+use hermes_core::channel;
+use hermes_core::config::Config;
+use hermes_core::manifest::{self, Kind};
+use hermes_core::model::Router;
+use hermes_core::peer::RpcError;
+use hermes_core::plugin::PluginProcess;
+use hermes_core::store::Store;
+use hermes_core::tools::Tools;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: hermesd [--check] <plugins-dir>\n  --check  start every plugin, handshake, then stop";
+const USAGE: &str = "usage: hermesd [--check] [--config FILE] <plugins-dir>
+  --config FILE  default hermes.toml
+  --check        load config, start every plugin, handshake, then stop";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -21,10 +28,13 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let mut check = false;
+    let mut config = PathBuf::from("hermes.toml");
     let mut dir = None;
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check = true,
+            "--config" => config = args.next().context("--config needs a file")?.into(),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -35,20 +45,49 @@ async fn run() -> Result<()> {
     }
     let Some(dir) = dir else { bail!("{USAGE}") };
 
-    let plugins = manifest::discover(&dir)?;
+    let cfg = Config::load(&config)?;
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+    restrict(&cfg.data_dir)?;
+    let store = Store::open(&cfg.data_dir.join("hermes.db"))?;
+    let router = Router::new(&cfg)?;
+
+    let mut tools = Tools::default();
+    let mut channels = Vec::new();
     let mut running = Vec::new();
-    for p in &plugins {
-        let mut proc = rpc::PluginProcess::spawn(p).with_context(|| p.manifest.id.clone())?;
-        let summary = proc
-            .initialize(p)
-            .await
-            .with_context(|| p.manifest.id.clone())?;
-        eprintln!(
-            "hermesd: {} {} ready, {summary}",
-            p.manifest.id,
-            p.manifest.kind.as_str()
-        );
+    for p in &manifest::discover(&dir)? {
+        let id = &p.manifest.id;
+        let (proc, mut incoming) = PluginProcess::spawn(p).with_context(|| id.clone())?;
+        proc.initialize(p).await.with_context(|| id.clone())?;
+        match p.manifest.kind {
+            Kind::Tool => {
+                let n = tools
+                    .register(id, proc.peer.clone())
+                    .await
+                    .with_context(|| id.clone())?;
+                eprintln!("hermesd: {id} ready, {n} tool(s)");
+                // MCP servers may send notifications or requests (sampling, …) we don't support yet.
+                let peer = proc.peer.clone();
+                tokio::spawn(async move {
+                    while let Some(m) = incoming.recv().await {
+                        if let Some(rid) = m.id {
+                            let _ = peer.respond(rid, Err(RpcError::not_found(&m.method)));
+                        }
+                    }
+                });
+            }
+            Kind::Channel => {
+                eprintln!("hermesd: {id} ready, channel");
+                channels.push((proc.peer.clone(), incoming));
+            }
+            Kind::Hook => eprintln!("hermesd: {id} ready, hook (hook points arrive after V1)"),
+        }
         running.push(proc);
+    }
+
+    let agent = Agent::new(store, router, tools);
+    for (peer, incoming) in channels {
+        tokio::spawn(channel::serve(agent.clone(), peer, incoming));
     }
     eprintln!("hermesd: {} plugin(s) running", running.len());
 
@@ -59,4 +98,11 @@ async fn run() -> Result<()> {
         proc.shutdown().await;
     }
     Ok(())
+}
+
+/// The data dir holds the whole history; only the owner may read it.
+fn restrict(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod {}", dir.display()))
 }

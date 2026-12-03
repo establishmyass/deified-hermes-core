@@ -1,0 +1,19 @@
+# Copy to hermes.toml and adjust.
+data_dir = ".hermes"
+
+# A local OpenAI-compatible server (ingine, vLLM, llama.cpp, …).
+[[providers]]
+id = "local"
+kind = "openai"
+base_url = "http://127.0.0.1:8080/v1"
+
+# A hosted one: the key is read from the environment, never stored in this file.
+# [[providers]]
+# id = "openai"
+# kind = "openai"
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+
+# capability -> models to try, in order
+[models]
+default = ["local:inkblot-2-mini"]
