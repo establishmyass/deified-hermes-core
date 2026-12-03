@@ -170,30 +170,29 @@ def test_crash_timeout_and_restart_budget(tmp_path):
         loader.unmount("demo.plugin")
 
 
-def test_legacy_approval_and_provider(tmp_path):
-    path = tmp_path / "old-plugin"
-    path.mkdir()
-    (path / "plugin.yaml").write_text("name: frozen\nversion: '1.0'\n")
-    (path / "__init__.py").write_text(dedent("""
-        import os
-        from .helpers import Provider
-        def register(ctx):
-            ctx.register_tool("old", "legacy", {"parameters": {}}, lambda args: [args["v"], os.getpid()])
-            ctx.register_web_search_provider(Provider())
-        """))
-    (path / "helpers.py").write_text("class Provider:\n    name = 'old'\n    def search(self, q): return [q]\n")
+def test_manifest_without_tier_is_rejected_and_provider_proxies(tmp_path):
+    old = tmp_path / "old-plugin"
+    old.mkdir()
+    (old / "plugin.yaml").write_text("name: frozen\nversion: '1.0'\n")
     kernel = ServiceKernel()
     loader = PluginLoader(kernel)
-    with pytest.raises(PermissionError, match="approval"):
-        loader.mount(path)
+    with pytest.raises(ValueError):
+        loader.mount(old, approved_permissions=NO_PERMISSIONS)
+
+    path = plugin(tmp_path / "provider", """
+        class Provider:
+            name = "old"
+            def search(self, q): return [q]
+
+        def apply(ctx):
+            ctx.register_provider("web_search", "old", Provider())
+        """)
     try:
-        host = loader.mount(path, approved_permissions=NO_PERMISSIONS)
-        value, pid = kernel.get_tool("old").handler({"v": 9})
-        assert value == 9 and pid != os.getpid() and host.manifest.tier == "isolated"
+        loader.mount(path)
         provider = kernel._providers["web_search", "old"][1]
         assert provider.search("books") == ["books"]
     finally:
-        loader.unmount("old-plugin")
+        loader.unmount("demo.plugin")
     assert not kernel._providers
     with pytest.raises(PluginHostUnavailable):
         provider.search("books")

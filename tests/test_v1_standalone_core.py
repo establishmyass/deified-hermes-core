@@ -125,6 +125,7 @@ def test_standalone_builtin_tools_jail_and_env_scrubbing(tmp_path: Path, monkeyp
         "terminal",
         {"command": "env"},
         files_root=files_root,
+        allow_unsandboxed_terminal=True,
     )
     assert t["success"] is True
     assert "TOP_SECRET_MASTER" not in t["stdout"]

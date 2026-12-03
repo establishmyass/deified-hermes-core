@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
 from core.audio import HttpOpenAICompatibleASRProvider, HttpOpenAICompatibleTTSProvider
 from core.kernel.bus import ServiceKernel
 from core.kernel.creator import CreatorManager
@@ -93,12 +95,16 @@ class ServerState:
         self.users = UserRepository(self.conn)
         self.workspaces = WorkspaceRepository(self.conn, self.config.data_root)
         self.sessions = SessionRepository(self.conn)
+        # Turns never survive a restart, so any lock still set belongs to a dead turn.
+        self.sessions.clear_turn_locks()
         self.usage = UsageRepository(self.conn)
         self.audit = AuditRepository(self.conn)
         self.plugin_secrets = PluginSecretRepository(self.conn, master_key=self.config.master_key)
 
         self.llm_store = EndpointStore(self.config.data_root / "llm_endpoints.db", key=self.config.master_key)
-        self.llm_router = FailoverRouter(self.llm_store)
+        # One pooled client so each LLM round reuses the TLS connection instead of a new handshake.
+        self.http_client = httpx.Client()
+        self.llm_router = FailoverRouter(self.llm_store, self.http_client)
 
         env_asr, env_tts = _build_env_audio_providers(config)
         self.vps_client = vps_client
@@ -232,3 +238,4 @@ class ServerState:
         with self.db_lock:
             self.conn.close()
         self.llm_store.close()
+        self.http_client.close()

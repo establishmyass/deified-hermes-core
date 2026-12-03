@@ -222,16 +222,16 @@ class UsageRepository:
             "total_cost_usd": row["total_cost"] if row else 0.0,
         }
 
-    def _user_usage(self, user_id: str, caller_user_id: str) -> sqlite3.Row:
+    def _user_usage(self, user_id: str, caller_user_id: str, since: float = 0.0) -> sqlite3.Row:
         if not isinstance(caller_user_id, str) or not caller_user_id.strip():
             raise PermissionError("An authenticated caller is required")
         row = self.conn.execute(
             """SELECT COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS total_tokens,
                       COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd
-               FROM users u LEFT JOIN usage_ledger l ON l.actor_user_id = ?
+               FROM users u LEFT JOIN usage_ledger l ON l.actor_user_id = ? AND l.created_at >= ?
                WHERE u.id = ? AND u.disabled_at IS NULL AND (u.id = ? OR u.role = 'owner')
                GROUP BY u.id""",
-            (user_id, caller_user_id, user_id),
+            (user_id, since, caller_user_id, user_id),
         ).fetchone()
         if row is None:
             raise PermissionError("User usage requires self or an active owner")
@@ -260,8 +260,10 @@ class UsageRepository:
         usd_budget: Optional[float] = None,
         *,
         caller_user_id: str,
+        since: float = 0.0,
     ) -> dict[str, bool]:
-        summary = self.get_usage_summary_by_user(user_id, caller_user_id=caller_user_id)
+        """Compare usage recorded at or after `since` (epoch seconds) with the given budgets."""
+        summary = dict(self._user_usage(user_id, caller_user_id, since))
         return {
             "tokens_exceeded": token_budget is not None and summary["total_tokens"] > token_budget,
             "cost_exceeded": usd_budget is not None and summary["total_cost_usd"] > usd_budget,

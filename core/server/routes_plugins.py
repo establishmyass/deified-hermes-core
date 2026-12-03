@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -404,7 +405,9 @@ async def dispatch_plugin_http_route(plugin_id: str, subpath: str, request: Requ
                 raise HTTPException(status_code=400, detail="Expected JSON request body") from None
 
     try:
-        result = spec.handler(payload) if request.method in ("POST", "PUT", "PATCH") else spec.handler()
+        # Plugin calls block on IPC for up to the host timeout; keep them off the event loop.
+        args = (payload,) if request.method in ("POST", "PUT", "PATCH") else ()
+        result = await asyncio.to_thread(spec.handler, *args)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except Exception:
@@ -412,7 +415,8 @@ async def dispatch_plugin_http_route(plugin_id: str, subpath: str, request: Requ
 
     if is_webhook and isinstance(result, dict) and isinstance(result.get("received"), dict):
         rec = result["received"]
-        state.plugin_kernel.emit(
+        await asyncio.to_thread(
+            state.plugin_kernel.emit,
             "channel.inbound",
             channel=plugin_id.removeprefix("deify.channel-"),
             chat_id=str(rec.get("chat_id", "")),

@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from core.llm.types import Json, NormalizedRequest, NormalizedResponse, UsageMetrics
 from core.storage.models import MessageRecord, UserRecord, WorkspaceRecord
-from core.tools.builtin import CORE_TOOL_SCHEMAS, _write_bytes_jailed, execute_core_tool
+from core.tools.builtin import CORE_TOOL_SCHEMAS, _write_bytes_jailed, execute_core_tool, terminal_sandbox_available
 from core.vps_client import _ALLOWLISTED, _PRIVILEGED, _READ
 
 _log = logging.getLogger(__name__)
@@ -109,6 +109,8 @@ def _tenant_tool_schemas(state: Any, user: UserRecord) -> list[Json]:
 
     for fn in CORE_TOOL_SCHEMAS:
         if user.role == "viewer" and fn["name"] in ("write_file", "patch", "terminal"):
+            continue
+        if fn["name"] == "terminal" and user.role != "owner" and not terminal_sandbox_available():
             continue
         seen.add(fn["name"])
         schemas.append({"type": "function", "function": dict(fn)})
@@ -399,6 +401,7 @@ def _execute_single_tool(
                 args,
                 files_root=ws_files_dir,
                 allow_write=(user.role != "viewer"),
+                allow_unsandboxed_terminal=(user.role == "owner"),
             )
             return json.dumps(res)
         except FileNotFoundError:
@@ -640,7 +643,10 @@ def run_workspace_agent_turn(
                     })
 
                 decoded_args, arg_err = _decode_tool_args(raw_args)
-                if arg_err is not None or decoded_args is None:
+                offered = {t.get("function", {}).get("name") for t in tools if isinstance(t, dict)}
+                if tool_name not in offered:
+                    raw_output = json.dumps({"success": False, "error": f"Tool {tool_name!r} is not available this turn."})
+                elif arg_err is not None or decoded_args is None:
                     raw_output = json.dumps({"success": False, "error": arg_err or "Invalid arguments"})
                 else:
                     # Hook 3: `turn.before_tool` (bail) — policy/guardrail/budget gate

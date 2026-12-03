@@ -14,7 +14,6 @@ import threading
 import types
 
 from core.kernel.host_wire import Channel
-from core.kernel.legacy_adapter import adapt
 from core.kernel.manifest import PluginManifest
 from core.kernel.types import PermissionSet
 from core.platform_compat import apply_process_limits
@@ -172,7 +171,7 @@ def main():
             sys.path.append(str(root))
             mod = package if module == "__init__" else importlib.import_module("plugin." + module)
             apply = getattr(mod, entry)
-            finish((adapt(apply) if params["legacy"] else apply)(ctx))
+            finish(apply(ctx))
         elif method == "invoke":
             handler = ctx.handlers[params["handle"]]
             if member := params.get("member"):

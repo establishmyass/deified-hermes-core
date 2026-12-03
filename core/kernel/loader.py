@@ -1,7 +1,6 @@
 """Install-time admission and lifecycle of isolated plugins from local directory or repo checkouts."""
 
 from collections import defaultdict, deque
-from dataclasses import asdict
 import errno
 import math
 import os
@@ -102,19 +101,12 @@ def read_plugin_metadata(directory) -> dict:
         _close_directory_fd(fd)
 
 
-def _read_manifest(fd: int, dirname: str, approved, fallback_dir: Path | None = None):
+def _read_manifest(fd: int, approved, fallback_dir: Path | None = None):
     data = _metadata(fd, fallback_dir)
     if data.get("tier") == "kernel":
         raise PermissionError("external plugins require tier: isolated")
-    legacy = "tier" not in data
-    if legacy:
-        if approved is None:
-            raise PermissionError("legacy plugins require explicit operator approval")
-        data.setdefault("id", dirname)
-        data.setdefault("name", data["id"])
-        data.setdefault("version", "0")
-        data.update(tier="isolated", entry="__init__:register")
-        data.setdefault("permissions", asdict(approved))
+    if "tier" not in data:
+        raise ValueError("plugin manifest must declare tier: isolated")
     p = data.setdefault("permissions", {})
     if not isinstance(p, dict):
         raise ValueError("expected permission mapping")
@@ -144,7 +136,7 @@ def _read_manifest(fd: int, dirname: str, approved, fallback_dir: Path | None = 
         for key in ("workspace_fs", "external_control", "ui_widget")
     ):
         raise PermissionError("manifest permissions differ from the approved installation")
-    return manifest, legacy
+    return manifest
 
 
 def _secret_values(names, source):
@@ -231,7 +223,7 @@ class PluginLoader:
         path = Path(directory)
         fd = _open_directory(path)
         try:
-            manifest, legacy = _read_manifest(fd, path.name, approved_permissions, path)
+            manifest = _read_manifest(fd, approved_permissions, path)
             if manifest.permissions.external_control == "tier1" and owner_granted_tier1 is not True:
                 raise PermissionError("Tier 1 requires explicit install-time Owner approval")
             eff_source = self._effective_secret_source(secret_source)
@@ -241,7 +233,6 @@ class PluginLoader:
                 manifest,
                 fd,
                 plugin_path=path.absolute(),
-                legacy=legacy,
                 secret_values=values,
                 owner_granted_tier1=owner_granted_tier1,
                 workspace=self.workspace,

@@ -117,7 +117,7 @@ export const api = {
     }),
   listMessages: (workspaceId: string, sessionId: string) =>
     request<{ messages: ChatMessage[] }>(
-      `/api/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}/messages`
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(sessionId)}/messages?newest=true`
     ),
   mintWsTicket: (workspace_id: string, session_id: string) =>
     request<{ ticket: string; expires_at: number; ttl_sec: number }>("/api/ws/ticket", {

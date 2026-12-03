@@ -104,6 +104,8 @@ class AuthService:
         self.config = config
         self._clock = clock
         self._lock = threading.RLock()
+        # shortcut: sessions, tickets and lockouts live in this process only; a restart logs everyone out and
+        # more than one server worker breaks login. Move them to SQLite before running several workers.
         self._sessions: dict[str, _SessionEntry] = {}
         self._ws_tickets: dict[str, _TicketEntry] = {}
         self._download_tickets: dict[str, _DownloadTicket] = {}
@@ -203,15 +205,17 @@ class AuthService:
             return None
         return entry
 
-    def verify_totp(self, user: UserRecord, code: str) -> None:
-        """Verify RFC 6238 TOTP with replay prevention and 5/15m brute-force lockout."""
+    def verify_totp(self, user: UserRecord, code: str, client: str = "") -> None:
+        """Verify RFC 6238 TOTP with replay prevention and 5/15m brute-force lockout per user and client."""
         now = self._clock()
+        # Keyed by client too, so someone guessing codes cannot lock the real user out from elsewhere.
+        lock_key = f"{user.id}|{client}"
         with self._lock:
-            locked_until = self._totp_locked_until.get(user.id, 0.0)
+            locked_until = self._totp_locked_until.get(lock_key, 0.0)
             if now < locked_until:
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many failed attempts")
             if not user.totp_secret_enc or len(code) != 6 or not code.isdigit():
-                self._record_totp_failure_locked(user.id, now)
+                self._record_totp_failure_locked(lock_key, now)
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
             try:
                 secret = decrypt_totp_secret(self.config.master_key, user.totp_secret_enc)
@@ -226,22 +230,23 @@ class AuthService:
                     matched_step = candidate
                     break
             if matched_step is None:
-                self._record_totp_failure_locked(user.id, now)
-                if now < self._totp_locked_until.get(user.id, 0.0):
+                self._record_totp_failure_locked(lock_key, now)
+                if now < self._totp_locked_until.get(lock_key, 0.0):
                     raise HTTPException(
                         status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many failed attempts"
                     )
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
             self._last_totp_step[user.id] = matched_step
-            self._totp_failures.pop(user.id, None)
+            self._totp_failures.pop(lock_key, None)
 
-    def _record_totp_failure_locked(self, user_id: str, now: float) -> None:
+    def _record_totp_failure_locked(self, lock_key: str, now: float) -> None:
         cutoff = now - _TOTP_LOCKOUT_WINDOW_SEC
-        history = [t for t in self._totp_failures.get(user_id, []) if t > cutoff]
+        history = [t for t in self._totp_failures.get(lock_key, []) if t > cutoff]
         history.append(now)
-        self._totp_failures[user_id] = history
+        self._totp_failures[lock_key] = history
         if len(history) >= _TOTP_LOCKOUT_FAILURES:
-            self._totp_locked_until[user_id] = now + _TOTP_LOCKOUT_WINDOW_SEC
+            self._totp_locked_until[lock_key] = now + _TOTP_LOCKOUT_WINDOW_SEC
+        self._prune_locked(now)
 
     def begin_webauthn(self, user: UserRecord) -> dict[str, Any]:
         creds = _parse_webauthn_creds(user.auth_credentials_json)
@@ -325,6 +330,11 @@ class AuthService:
             self._ws_tickets = {k: v for k, v in self._ws_tickets.items() if now < v.expires_at}
         if len(self._download_tickets) > 2048:
             self._download_tickets = {k: v for k, v in self._download_tickets.items() if now < v.expires_at}
+        if len(self._totp_failures) > 4096:
+            cutoff = now - _TOTP_LOCKOUT_WINDOW_SEC
+            self._totp_failures = {k: v for k, v in self._totp_failures.items() if v and v[-1] > cutoff}
+        if len(self._totp_locked_until) > 4096:
+            self._totp_locked_until = {k: v for k, v in self._totp_locked_until.items() if now < v}
         if len(self._webauthn_challenges) > 1024:
             self._webauthn_challenges = {
                 k: v for k, v in self._webauthn_challenges.items() if now < v.expires_at
@@ -480,7 +490,7 @@ def totp_verify(body: TOTPVerifyBody, request: Request, response: Response) -> d
     if user is None or user.disabled_at is not None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     try:
-        state.auth_service.verify_totp(user, body.code.strip())
+        state.auth_service.verify_totp(user, body.code.strip(), request.client.host if request.client else "")
     except HTTPException as exc:
         with state.db_lock:
             state.audit.log_event(

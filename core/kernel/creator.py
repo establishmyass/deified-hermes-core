@@ -19,6 +19,7 @@ from core.kernel.loader import PluginLoader, read_plugin_metadata
 from core.kernel.manifest import PluginManifest, parse_manifest
 from core.kernel.sandbox_runner import SandboxReport, run_staged_sandbox
 from core.kernel.types import PermissionSet
+from core.platform_compat import resolve_sandbox_mode
 
 _log = logging.getLogger(__name__)
 
@@ -191,6 +192,10 @@ class CreatorManager:
         self._records: dict[tuple[str, str], StagingRecord] = {}
         self._load_staging_index_locked()
 
+    def _loader_uses_bwrap(self) -> bool:
+        # Subprocess modes run plugins as the server user, so agent-written code must not be mounted there.
+        return self.loader is not None and resolve_sandbox_mode(self.loader.sandbox_mode) == "bwrap"
+
     def _validate_ids(self, plugin_id: str, rev: str) -> tuple[str, str]:
         if not isinstance(plugin_id, str) or not _ID_RE.match(plugin_id):
             raise PermissionError(f"Invalid plugin_id: {plugin_id!r}")
@@ -330,6 +335,9 @@ class CreatorManager:
                         if actual_digest != expected_digest:
                             _log.error("Refusing to mount mutated persisted plugin %s (digest mismatch)", plugin_id)
                             continue
+                    if directory.is_relative_to(self.active_root) and not self._loader_uses_bwrap():
+                        _log.error("Refusing to mount Creator Mode plugin %s without Bubblewrap", plugin_id)
+                        continue
                     perms = _permissions_from_dict(entry.get("permissions") or {})
                     tier1 = bool(entry.get("owner_granted_tier1", False))
                     self.loader.mount(
@@ -537,6 +545,8 @@ class CreatorManager:
         secret_source: Any = None,
     ) -> StagingRecord:
         assert rec.manifest is not None
+        if self.loader is not None and not self._loader_uses_bwrap():
+            raise PermissionError("Creator Mode plugins can only be mounted under the Bubblewrap sandbox")
         dest = (self.active_root / rec.plugin_id).resolve()
         if not dest.is_relative_to(self.active_root):
             raise PermissionError("Active plugin destination escaped active root")

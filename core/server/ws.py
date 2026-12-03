@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import inspect
 import json
+import logging
 import re
 import threading
 import uuid
@@ -23,6 +25,7 @@ from .config import normalize_origin
 
 _MAX_WS_FRAME_BYTES = 256 * 1024
 _MENTION_RE = re.compile(r"(?:^|\s)@agent\b", re.IGNORECASE)
+_log = logging.getLogger(__name__)
 
 
 def _serialize_message(msg: MessageRecord) -> dict[str, Any]:
@@ -192,6 +195,23 @@ def _runner_accepts_kwarg(runner: Any, name: str) -> bool:
     return False
 
 
+def _monthly_budget_exceeded(state, user_id: str) -> bool:
+    with state.db_lock:
+        user = state.users.get_user(user_id)
+        if user is None or (user.token_budget_monthly is None and user.usd_budget_monthly is None):
+            return False
+        month_start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        # shortcut: no price table yet, so cost is recorded as 0 and the USD budget only bites once adapters report cost.
+        result = state.usage.check_budget(
+            user_id,
+            user.token_budget_monthly,
+            user.usd_budget_monthly,
+            caller_user_id=user_id,
+            since=month_start.timestamp(),
+        )
+    return result["tokens_exceeded"] or result["cost_exceeded"]
+
+
 async def _handle_message_send(
     websocket: WebSocket,
     state,
@@ -208,19 +228,23 @@ async def _handle_message_send(
         return
 
     with state.db_lock:
-        if not authorize_workspace_action(state.conn, conn.user_id, conn.workspace_id, "write_message"):
-            await websocket.send_json({"type": "error", "code": 403, "error": "Forbidden"})
-            return
-        session: SessionRecord | None = state.sessions.get_session(
-            conn.session_id,
-            workspace_id=conn.workspace_id,
-            actor_user_id=conn.user_id,
+        allowed = authorize_workspace_action(state.conn, conn.user_id, conn.workspace_id, "write_message")
+        session: SessionRecord | None = (
+            state.sessions.get_session(conn.session_id, workspace_id=conn.workspace_id, actor_user_id=conn.user_id)
+            if allowed
+            else None
         )
-        if session is None:
-            await websocket.send_json({"type": "error", "code": 404, "error": "Session not found"})
-            return
+    if not allowed:
+        await websocket.send_json({"type": "error", "code": 403, "error": "Forbidden"})
+        return
+    if session is None:
+        await websocket.send_json({"type": "error", "code": 404, "error": "Session not found"})
+        return
 
     should_trigger_agent = session.trigger_mode == "always" or bool(_MENTION_RE.search(text))
+    if should_trigger_agent and _monthly_budget_exceeded(state, conn.user_id):
+        await websocket.send_json({"type": "error", "code": 402, "error": "Monthly usage budget exceeded"})
+        return
     lock_id = uuid.uuid4().hex if should_trigger_agent else None
 
     if lock_id is not None:
@@ -266,6 +290,7 @@ async def _handle_message_send(
                 workspace_id=conn.workspace_id,
                 limit=100,
                 trusted_system=True,
+                newest=True,
             )
 
         loop = asyncio.get_running_loop()
@@ -373,15 +398,8 @@ async def _handle_message_send(
             with hub._lock:
                 hub._interrupts.pop(conn.session_id, None)
             with state.db_lock:
-                try:
-                    state.sessions.release_turn_lock(
-                        conn.session_id,
-                        lock_id,
-                        workspace_id=conn.workspace_id,
-                        actor_user_id=conn.user_id,
-                    )
-                except Exception:
-                    pass
+                # Not release_turn_lock: that needs the user's current rights, which may be gone mid-turn.
+                state.sessions.clear_turn_locks(conn.session_id, lock_id)
 
 
 @router.websocket("/api/ws")
@@ -438,6 +456,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         workspace_id=entry.workspace_id,
         session_id=entry.session_id,
     )
+    turn_tasks: set[asyncio.Task] = set()
+
+    def _finish_turn_task(task: asyncio.Task) -> None:
+        turn_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            _log.debug("Turn task ended with %r (client likely gone)", task.exception())
+
     presence = hub._register(conn)
     await hub.broadcast(
         conn.workspace_id,
@@ -485,7 +510,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 else:
                     hub.request_interrupt(conn.session_id)
             elif event_type == "message.send":
-                await _handle_message_send(websocket, state, hub, conn, frame)
+                # Run in the background so this loop keeps reading frames such as turn.interrupt.
+                task = asyncio.create_task(_handle_message_send(websocket, state, hub, conn, frame))
+                turn_tasks.add(task)
+                task.add_done_callback(_finish_turn_task)
             else:
                 await websocket.send_json({"type": "error", "code": 400, "error": "Unknown event type"})
     except WebSocketDisconnect:

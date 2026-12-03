@@ -62,6 +62,8 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       DEIFY_DATA_ROOT: /data
+      # Port is reachable only from Caddy and host loopback, so trust their X-Forwarded-For for per-client login limits.
+      FORWARDED_ALLOW_IPS: "*"
       DEIFY_STATIC_DIR: /opt/agent/frontend/dist
       DEIFY_PLUGIN_SANDBOX_MODE: ${DEIFY_PLUGIN_SANDBOX_MODE:-container_subprocess}
       DEIFY_AUTO_PLUGINS: ${DEIFY_AUTO_PLUGINS:-}

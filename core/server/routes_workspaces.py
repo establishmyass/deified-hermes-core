@@ -344,6 +344,7 @@ def list_messages(
     request: Request,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    newest: bool = Query(default=False),
     user: UserRecord = Depends(require_user),
 ) -> dict[str, Any]:
     state = get_state(request)
@@ -353,7 +354,7 @@ def list_messages(
         if session is None:
             raise HTTPException(status_code=404, detail="Session not found")
         msgs = state.sessions.list_session_messages(
-            session_id, workspace_id=workspace_id, limit=limit, offset=offset, actor_user_id=user.id
+            session_id, workspace_id=workspace_id, limit=limit, offset=offset, actor_user_id=user.id, newest=newest
         )
     return {"messages": [_serialize_message(m) for m in msgs]}
 

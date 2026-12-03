@@ -75,6 +75,75 @@ class _Provider:
 _VALID_SANDBOX_MODES = frozenset({"auto", "bwrap", "container_subprocess", "portable_subprocess"})
 
 
+def bwrap_argv(*, share_net: bool, mounts: list[str], chdir: str, command: list[str], sdk: bool = True) -> list[str]:
+    """Bubblewrap argv: read-only system libs, Python at /runtime/bin/python, optional core SDK at /sdk."""
+    launcher = locate_binary("bwrap", search_path=os.defpath)
+    if not launcher:
+        raise PluginHostUnavailable("Linux Bubblewrap is required for isolated execution")
+    args = [
+        *launcher,
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+    ]
+    if share_net:
+        args.append("--share-net")
+        for path in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl/certs"):
+            if Path(path).exists():
+                args.extend(("--ro-bind", path, path))
+
+    executable = Path(sys.executable).resolve()
+    for path in ("/usr/lib", "/usr/lib64", "/lib", "/lib64"):
+        if Path(path).is_dir():
+            args.extend(("--ro-bind", path, path))
+    stdlib = Path(sysconfig.get_path("stdlib"))
+    py_lib = executable.parent.parent / "lib"
+    args.extend(("--ro-bind", str(executable), "/runtime/bin/python"))
+    if py_lib.is_dir() and stdlib.is_relative_to(py_lib):
+        args.extend(("--ro-bind", str(py_lib), "/runtime/lib"))
+    else:
+        args.extend(("--ro-bind", str(stdlib), f"/runtime/lib/{stdlib.name}"))
+    if sdk:
+        kernel = Path(__file__).parent
+        args.extend(
+            (
+                "--ro-bind",
+                str(kernel),
+                "/sdk/core/kernel",
+                "--ro-bind",
+                str(kernel.parent / "platform_compat.py"),
+                "/sdk/core/platform_compat.py",
+                "--ro-bind",
+                str(Path(yaml.__file__).parent),
+                "/sdk/yaml",
+            )
+        )
+    args.extend(mounts)
+    args.extend(
+        (
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--size",
+            str(16 << 20),
+            "--tmpfs",
+            "/tmp",
+            "--chdir",
+            chdir,
+            "--remount-ro",
+            "/",
+            "--",
+            *command,
+        )
+    )
+    return args
+
+
 def _resolve_verified_plugin_dir(directory_fd: int, plugin_path: Path | None) -> Path:
     """Verify plugin directory identity via samestat (no Linux-only /proc dependency)."""
     if plugin_path is not None:
@@ -128,66 +197,12 @@ def _launch(directory_fd, token, network, child, *, sandbox_mode="bwrap", plugin
             start_new_session=IS_POSIX,
         )
 
-    launcher = locate_binary("bwrap", search_path=os.defpath)
-    if not launcher:
-        raise PluginHostUnavailable("Linux Bubblewrap is required for isolated plugins")
     env["DEIFY_STRICT_SECCOMP"] = "1"
-    args = [
-        *launcher,
-        "--unshare-all",
-        "--unshare-user",
-        "--disable-userns",
-        "--die-with-parent",
-        "--new-session",
-        "--cap-drop",
-        "ALL",
-    ]
-    if network == ("*",):
-        args.append("--share-net")
-        for path in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl/certs"):
-            if Path(path).exists():
-                args.extend(("--ro-bind", path, path))
-
-    executable = Path(sys.executable).resolve()
-    for path in ("/usr/lib", "/usr/lib64", "/lib", "/lib64"):
-        if Path(path).is_dir():
-            args.extend(("--ro-bind", path, path))
-    kernel = Path(__file__).parent
-    platform_mod = kernel.parent / "platform_compat.py"
-    stdlib = Path(sysconfig.get_path("stdlib"))
-    py_lib = executable.parent.parent / "lib"
-    args.extend(("--ro-bind", str(executable), "/runtime/bin/python"))
-    if py_lib.is_dir() and stdlib.is_relative_to(py_lib):
-        args.extend(("--ro-bind", str(py_lib), "/runtime/lib"))
-    else:
-        args.extend(("--ro-bind", str(stdlib), f"/runtime/lib/{stdlib.name}"))
-    args.extend(
-        (
-            "--ro-bind",
-            str(kernel),
-            "/sdk/core/kernel",
-            "--ro-bind",
-            str(platform_mod),
-            "/sdk/core/platform_compat.py",
-            "--ro-bind",
-            str(Path(yaml.__file__).parent),
-            "/sdk/yaml",
-            "--ro-bind-fd",
-            str(directory_fd),
-            "/plugin",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--size",
-            str(16 << 20),
-            "--tmpfs",
-            "/tmp",
-            "--chdir",
-            "/plugin",
-            "--remount-ro",
-            "/",
-            "--",
+    args = bwrap_argv(
+        share_net=network == ("*",),
+        mounts=["--ro-bind-fd", str(directory_fd), "/plugin"],
+        chdir="/plugin",
+        command=[
             "/runtime/bin/python",
             "-I",
             "-B",
@@ -197,7 +212,7 @@ def _launch(directory_fd, token, network, child, *, sandbox_mode="bwrap", plugin
             "/sdk",
             token,
             "/plugin",
-        )
+        ],
     )
     return subprocess.Popen(
         args,
@@ -250,7 +265,7 @@ class _Generation:
         self.proc = started.result()
         self.channel.call(
             "load",
-            {"manifest": asdict(self.host.manifest), "legacy": self.host.legacy, "secrets": self.host.secrets},
+            {"manifest": asdict(self.host.manifest), "secrets": self.host.secrets},
             time.monotonic() + self.host.timeout,
         )
 
@@ -418,7 +433,6 @@ class PluginHost:
         directory_fd,
         *,
         plugin_path: Path | None = None,
-        legacy,
         secret_values,
         owner_granted_tier1,
         workspace,
@@ -435,7 +449,7 @@ class PluginHost:
             raise ValueError(f"unsupported sandbox_mode: {sandbox_mode!r}")
         self.kernel, self.manifest, self.directory_fd = kernel, manifest, directory_fd
         self.plugin_path = plugin_path
-        self.legacy, self.secrets = legacy, secret_values
+        self.secrets = secret_values
         self.owner_granted_tier1 = owner_granted_tier1
         self.workspace, self.broker_call, self.audit = workspace, broker_call, audit
         self.timeout = timeout

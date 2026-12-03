@@ -230,20 +230,33 @@ def run_staged_sandbox(
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError("Staged plugin path must be a real directory")
 
-    repo_root = str(Path(__file__).resolve().parents[2])
+    from core.kernel.host import bwrap_argv
+    from core.kernel.host_wire import PluginHostUnavailable
+
     env = {"PATH": os.defpath, "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    cmd = [
-        sys.executable,
-        "-I",
-        "-B",
-        "-u",
-        "-c",
-        "import sys; sys.path.insert(0, sys.argv[1]); from core.kernel.sandbox_runner import _child_main; _child_main()",
-        repo_root,
-        str(target.resolve(strict=True)),
-        str(int(memory_limit_mb)),
-        str(max(1, int(timeout_sec))),
-    ]
+    # Staged code is untrusted: without Bubblewrap it would run as the server user with full data access.
+    # The JSON verdict is printed by the same process that runs plugin code, so it is advisory only;
+    # the real guard is that promoted plugins also run under Bubblewrap with their manifest permissions.
+    try:
+        cmd = bwrap_argv(
+            share_net=False,
+            mounts=["--ro-bind", str(target.resolve(strict=True)), "/plugin"],
+            chdir="/plugin",
+            command=[
+                "/runtime/bin/python",
+                "-I",
+                "-B",
+                "-u",
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); from core.kernel.sandbox_runner import _child_main; _child_main()",
+                "/sdk",
+                "/plugin",
+                str(int(memory_limit_mb)),
+                str(max(1, int(timeout_sec))),
+            ],
+        )
+    except PluginHostUnavailable:
+        raise PermissionError("Creator Mode testing requires Bubblewrap on this host") from None
 
     started = time.monotonic()
     proc = subprocess.Popen(

@@ -582,3 +582,33 @@ def test_spa_bundle_served_with_security_headers(tmp_path: Path):
         missing_api = client.get("/api/nonexistent")
         assert missing_api.status_code == 404
         assert missing_api.json()["detail"] == "Not found"
+
+
+def test_ws_interrupt_reaches_running_turn_on_same_socket(env):
+    clock: _FakeClock = env["clock"]
+    owner_c = _login_client(env["app"], "alice_owner", OWNER_TOTP_RAW, clock)
+    hdr = {"Origin": PWA_ORIGIN}
+
+    def blocking_runner(state, *, workspace_id, session_id, user_id, history, interrupt):
+        return ("stopped" if interrupt.wait(5.0) else "never interrupted"), {}
+
+    env["state"].agent_runner = blocking_runner
+    ws_id = owner_c.post(
+        "/api/workspaces", json={"slug": "stop-ws", "name": "Stop", "kind": "team"}, headers=hdr
+    ).json()["workspace"]["id"]
+    sess_id = owner_c.post(
+        f"/api/workspaces/{ws_id}/sessions",
+        json={"title": "Run", "mode": "solo", "trigger_mode": "always"},
+        headers=hdr,
+    ).json()["session"]["id"]
+    ticket = owner_c.post("/api/ws/ticket", json={"workspace_id": ws_id, "session_id": sess_id}, headers=hdr).json()[
+        "ticket"
+    ]
+    with owner_c.websocket_connect(f"/api/ws?ticket={ticket}", headers={"Origin": PWA_ORIGIN}) as ws:
+        assert ws.receive_json()["type"] == "presence.update"
+        ws.send_json({"type": "message.send", "content": "long job"})
+        assert ws.receive_json()["type"] == "message.committed"
+        ws.send_json({"type": "turn.interrupt"})
+        delta = ws.receive_json()
+        assert delta["type"] == "turn.delta" and delta["delta"] == "stopped"
+        assert ws.receive_json()["message"]["role"] == "assistant"

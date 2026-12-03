@@ -8,6 +8,7 @@ VPS control, and vertical capabilities live outside Core as isolated plugins.
 from __future__ import annotations
 
 import errno
+import functools
 import os
 import re
 import signal
@@ -23,6 +24,8 @@ from core.platform_compat import (
     SUPPORTS_DIR_FD,
     ensure_rel_parent_dirs,
     list_files_no_follow,
+    locate_binary,
+    probe_bwrap_usable,
     validate_rel_segments,
 )
 
@@ -211,12 +214,40 @@ def _scrubbed_terminal_env(files_root: Path) -> dict[str, str]:
     return env
 
 
+@functools.lru_cache(maxsize=1)
+def terminal_sandbox_available() -> bool:
+    return probe_bwrap_usable()
+
+
+def _bwrap_terminal_argv(workdir: str, shell_cmd: list[str]) -> list[str]:
+    """Wrap a shell command so it sees read-only system dirs and only this workspace's files at /workspace."""
+    launcher = locate_binary("bwrap", search_path=os.defpath)
+    if not launcher:
+        raise PermissionError("Bubblewrap is required for the sandboxed terminal")
+    args = [*launcher, "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
+    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc"):
+        if os.path.islink(path):
+            args += ["--symlink", os.readlink(path), path]
+        elif os.path.isdir(path):
+            args += ["--ro-bind", path, path]
+    args += [
+        "--bind", workdir, "/workspace",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--chdir", "/workspace",
+        "--", *shell_cmd,
+    ]
+    return args
+
+
 def execute_core_tool(
     tool_name: str,
     args: dict[str, Any],
     *,
     files_root: Path,
     allow_write: bool = True,
+    allow_unsandboxed_terminal: bool = False,
 ) -> dict[str, Any]:
     """Execute one built-in workspace tool strictly anchored inside files_root."""
     files_root.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -313,8 +344,15 @@ def execute_core_tool(
         if files_root.is_symlink():
             raise PermissionError("Symlinked workspace directory rejected")
         cwd = str(files_root.resolve(strict=True))
-        env = _scrubbed_terminal_env(Path(cwd))
         shell_cmd = ["/bin/sh", "-c", command] if IS_POSIX else ["cmd.exe", "/d", "/s", "/c", command]
+        if terminal_sandbox_available():
+            env = _scrubbed_terminal_env(Path("/workspace"))
+            shell_cmd = _bwrap_terminal_argv(cwd, shell_cmd)
+        elif allow_unsandboxed_terminal:
+            env = _scrubbed_terminal_env(Path(cwd))
+        else:
+            # Without a sandbox the shell runs as the server user and can read every secret under the data root.
+            raise PermissionError("Terminal requires Bubblewrap on this host (owner-only without it)")
         proc = subprocess.Popen(
             shell_cmd,
             stdin=subprocess.DEVNULL,

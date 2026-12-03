@@ -131,6 +131,18 @@ class SessionRepository:
             )
             return cursor.rowcount == 1
 
+    def clear_turn_locks(self, session_id: str | None = None, lock_id: str | None = None) -> int:
+        """Server-side release: the server's own lock when its turn ends, or every lock at startup."""
+        if (session_id is None) != (lock_id is None):
+            raise ValueError("pass both session_id and lock_id, or neither")
+        with immediate_transaction(self.conn):
+            sql = "UPDATE sessions SET active_turn_lock_id = NULL, active_turn_lock_owner_id = NULL"
+            if session_id is None:
+                return self.conn.execute(sql + " WHERE active_turn_lock_id IS NOT NULL").rowcount
+            return self.conn.execute(
+                sql + " WHERE id = ? AND active_turn_lock_id = ?", (session_id, lock_id)
+            ).rowcount
+
     def add_message(
         self,
         session_id: str,
@@ -245,16 +257,20 @@ class SessionRepository:
         offset: int = 0,
         actor_user_id: str | None = None,
         trusted_system: bool = False,
+        newest: bool = False,
     ) -> list[MessageRecord]:
+        """Messages oldest-first; with newest=True, the last `limit` messages (offset counts back from the end)."""
         ws_id = _require_workspace_id(workspace_id)
         with workspace_read(self.conn, ws_id, actor_user_id, trusted_system=trusted_system):
             cursor = self.conn.cursor()
             cursor.execute(
-                """
-                SELECT * FROM messages
-                WHERE session_id = ? AND workspace_id = ?
-                ORDER BY seq ASC
-                LIMIT ? OFFSET ?
+                f"""
+                SELECT * FROM (
+                    SELECT * FROM messages
+                    WHERE session_id = ? AND workspace_id = ?
+                    ORDER BY seq {"DESC" if newest else "ASC"}
+                    LIMIT ? OFFSET ?
+                ) ORDER BY seq ASC
                 """,
                 (session_id, ws_id, limit, offset),
             )
