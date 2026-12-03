@@ -4,3 +4,4 @@ plugins/web/ui/dist/
 plugins/web/hermes-web
 .hermes/
 hermes.toml
+plugins/web/ui/test-results/

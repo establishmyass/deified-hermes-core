@@ -5,6 +5,7 @@
 use hermes_core::agent::Agent;
 use hermes_core::channel;
 use hermes_core::config::Config;
+use hermes_core::identity::Identity;
 use hermes_core::manifest::{Manifest, Plugin};
 use hermes_core::model::Router;
 use hermes_core::peer::{Incoming, Peer};
@@ -14,6 +15,7 @@ use hermes_core::tools::Tools;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -53,7 +55,7 @@ fn code_tools() -> Plugin {
 async fn start(p: &Plugin, workspace: &Path) -> (PluginProcess, Tools) {
     let (proc, mut incoming) = PluginProcess::spawn(p, Some(workspace)).unwrap();
     tokio::spawn(async move { while incoming.recv().await.is_some() {} });
-    proc.initialize(p).await.unwrap();
+    proc.initialize(p, "").await.unwrap();
     let mut tools = Tools::default();
     assert_eq!(
         tools
@@ -317,25 +319,30 @@ async fn turn(ws: &Path, base_url: &str, model: &str, prompt: &str, live: bool) 
     .unwrap();
     let p = code_tools();
     let (proc, tools) = start(&p, cfg.workspace.as_deref().unwrap()).await;
-    let agent = Agent::new(
-        Store::open_in_memory().unwrap(),
-        Router::new(&cfg).unwrap(),
-        tools,
-    );
+    let store = Store::open_in_memory().unwrap();
+    let identity = Arc::new(Identity::new(&cfg.identity, &store).unwrap());
+    let token = identity.issue_login(&store, "owner").unwrap().token;
+    let agent = Agent::new(store, Router::new(&cfg).unwrap(), tools);
     let ((core_side, core_in), (ch, mut rx)) = pipe();
-    tokio::spawn(channel::serve(agent, core_side, core_in));
+    tokio::spawn(channel::serve(agent, identity, core_side, core_in));
 
     let r = ch
-        .request("session.create", json!({"workspaceId": "default"}))
+        .request(
+            "session.create",
+            json!({"token": token, "workspaceId": "default"}),
+        )
         .await
         .unwrap();
     let sid = r["sessionId"].as_str().unwrap();
-    ch.request("events.subscribe", json!({"sessionId": sid, "afterSeq": 0}))
-        .await
-        .unwrap();
+    ch.request(
+        "events.subscribe",
+        json!({"token": token, "sessionId": sid, "afterSeq": 0}),
+    )
+    .await
+    .unwrap();
     ch.request(
         "turn.submit",
-        json!({"sessionId": sid, "input": {"text": prompt}}),
+        json!({"token": token, "sessionId": sid, "input": {"text": prompt}}),
     )
     .await
     .unwrap();

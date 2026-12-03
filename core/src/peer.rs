@@ -42,6 +42,13 @@ impl RpcError {
             message: format!("{e:#}"),
         }
     }
+    /// No valid login token, or a rejected setup code or passkey.
+    pub fn unauthenticated(e: impl std::fmt::Display) -> Self {
+        Self {
+            code: -32001,
+            message: format!("{e:#}"),
+        }
+    }
 }
 
 /// None once the other side has closed, so later requests fail instead of waiting forever.

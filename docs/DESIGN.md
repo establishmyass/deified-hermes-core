@@ -48,9 +48,9 @@ multi-user support needs no migration.
 
 ```
  Browser (TS UI)
-      │  HTTPS + WebSocket
+      │  HTTP: JSON POST + Server-Sent Events
  ┌────▼─────────────┐
- │ web channel (Go) │  channel plugin: serves the UI, handles login, relays events
+ │ web channel (Go) │  channel plugin: serves the UI, relays calls and events
  └────┬─────────────┘
       │  plugin protocol (JSON-RPC over stdio)
  ┌────▼──────────────────────────────────────────────┐
@@ -79,8 +79,9 @@ Third-party MCP servers in any language can be mounted as tool plugins.
 
 ### Core components
 
-- **Identity**: V1 has one owner. Login is by passkey, with a recovery code. Sessions
-  are bound to channels.
+- **Identity**: V1 has one owner. Login is by passkey. The first passkey needs a
+  one-time setup code that hermesd prints at startup. Recovery codes come after V1.
+  Channels pass a login token on every call; the core stores only its hash.
 - **Policy**: each plugin's manifest declares its capabilities: filesystem paths,
   network egress, secrets, exec, approval-required actions. The core denies anything
   undeclared. Approval-required actions are declared now but enforced after V1.
@@ -173,3 +174,10 @@ of real daily use.
 - Frontend: React.
 - Repo: fresh orphan branch `rewrite`; the old code stays in `main`'s history.
 - V1 uses MCP tools only; skills come later.
+- The browser talks to the web channel over JSON POST and Server-Sent Events, not a
+  WebSocket. Events flow one way, and `EventSource` reconnects by itself and resumes
+  after the last `seq` it received. A stream ends when its login does (logout or expiry),
+  and the reconnect then finds the browser signed out.
+- The core owns identity: passkeys, logins, and the user behind each call. A channel
+  relays the WebAuthn ceremony and holds the token. The web channel keeps the token in
+  an HttpOnly, SameSite=Strict cookie.

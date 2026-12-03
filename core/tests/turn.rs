@@ -1,9 +1,10 @@
-//! M1 acceptance: a channel runs full turns through the core, with a model and an MCP tool.
+//! M1 acceptance: a logged-in channel runs full turns through the core, with a model and an MCP tool.
 //! The model is a fake OpenAI-compatible server, or a real one with `cargo test -- --ignored`.
 
 use hermes_core::agent::Agent;
 use hermes_core::channel;
 use hermes_core::config::Config;
+use hermes_core::identity::Identity;
 use hermes_core::model::Router;
 use hermes_core::peer::{Incoming, Peer};
 use hermes_core::store::Store;
@@ -134,29 +135,36 @@ async fn read_request_body(sock: &mut tokio::net::TcpStream) -> Value {
     }
 }
 
+/// A test channel, logged in as the owner.
+struct Channel {
+    peer: Peer,
+    token: String,
+}
+
 /// Starts the core with one model and the echo tool; returns a connected test channel.
-async fn start_core(base_url: &str, model: &str) -> (Peer, UnboundedReceiver<Incoming>) {
+async fn start_core(base_url: &str, model: &str) -> (Channel, UnboundedReceiver<Incoming>) {
     let cfg = Config::parse(&format!(
         "[[providers]]\nid = \"m\"\nkind = \"openai\"\nbase_url = \"{base_url}\"\n[models]\ndefault = [\"m:{model}\"]\n"
     ))
     .unwrap();
-    let agent = Agent::new(
-        Store::open_in_memory().unwrap(),
-        Router::new(&cfg).unwrap(),
-        echo_tool().await,
-    );
-    let ((core_side, core_in), channel) = pipe();
-    tokio::spawn(channel::serve(agent, core_side, core_in));
-    channel
+    let store = Store::open_in_memory().unwrap();
+    let identity = Arc::new(Identity::new(&cfg.identity, &store).unwrap());
+    let agent = Agent::new(store, Router::new(&cfg).unwrap(), echo_tool().await);
+    let token = identity.issue_login(agent.store(), "owner").unwrap().token;
+    let ((core_side, core_in), (peer, rx)) = pipe();
+    tokio::spawn(channel::serve(agent, identity, core_side, core_in));
+    (Channel { peer, token }, rx)
 }
 
-async fn req(ch: &Peer, method: &str, params: Value) -> anyhow::Result<Value> {
-    tokio::time::timeout(Duration::from_secs(10), ch.request(method, params))
+/// Calls the core with the channel's login token.
+async fn req(ch: &Channel, method: &str, mut params: Value) -> anyhow::Result<Value> {
+    params["token"] = json!(ch.token);
+    tokio::time::timeout(Duration::from_secs(10), ch.peer.request(method, params))
         .await
         .expect("request timed out")
 }
 
-async fn new_session(ch: &Peer) -> String {
+async fn new_session(ch: &Channel) -> String {
     let r = req(ch, "session.create", json!({"workspaceId": "default"}))
         .await
         .unwrap();
@@ -270,17 +278,23 @@ async fn full_turn_with_tool() {
         "call_1"
     );
 
-    // A channel that (re)connects replays the stored log without the deltas.
-    req(
+    // A channel that (re)connects gets the stored log without the deltas, in the reply, so no
+    // live event can overtake it. The reply also says when the login ends.
+    let r = req(
         &ch,
         "events.subscribe",
         json!({"sessionId": sid, "afterSeq": 0}),
     )
     .await
     .unwrap();
-    let replayed = events_until(&mut rx, 5, false, turn_ended).await;
-    assert_eq!(stored_types(&replayed), stored_types(&events));
+    let replayed = r["events"].as_array().unwrap();
+    assert_eq!(stored_types(replayed), stored_types(&events));
     assert_eq!(replayed.len(), 5);
+    assert!(r["expiresAt"].as_i64().unwrap() > stored[4]["at"].as_i64().unwrap());
+    assert!(
+        rx.try_recv().is_err(),
+        "the replay was also sent as notifications"
+    );
 
     // A subscriber that claims to be ahead of the log still gets new live events.
     let s2 = req(&ch, "session.create", json!({"workspaceId": "default"}))
@@ -391,6 +405,36 @@ async fn one_turn_at_a_time_and_interrupt() {
         )
         .await
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn calls_need_a_login() {
+    let (mut ch, _rx) = start_core("http://127.0.0.1:9/v1", "unused").await;
+    let unauthenticated = |r: anyhow::Result<Value>| r.unwrap_err().to_string().contains("-32001");
+    assert_eq!(
+        req(&ch, "identity.status", json!({})).await.unwrap(),
+        json!({"registered": false, "authenticated": true})
+    );
+    // Logging in needs a passkey, and registering the first one needs the setup code.
+    assert!(unauthenticated(
+        req(&ch, "identity.login.begin", json!({})).await
+    ));
+    assert!(unauthenticated(
+        req(&ch, "identity.register.begin", json!({"setupCode": "nope"})).await
+    ));
+
+    req(&ch, "identity.logout", json!({})).await.unwrap();
+    assert!(unauthenticated(
+        req(&ch, "session.create", json!({"workspaceId": "ws"})).await
+    ));
+    ch.token = "forged".into();
+    assert!(unauthenticated(
+        req(&ch, "session.list", json!({"workspaceId": "ws"})).await
+    ));
+    assert_eq!(
+        req(&ch, "identity.status", json!({})).await.unwrap()["authenticated"],
+        false
     );
 }
 

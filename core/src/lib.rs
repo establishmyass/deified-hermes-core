@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod channel;
 pub mod config;
+pub mod identity;
 pub mod manifest;
 pub mod model;
 pub mod peer;

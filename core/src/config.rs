@@ -16,6 +16,25 @@ pub struct Config {
     pub providers: Vec<Provider>,
     /// capability -> ordered "provider:model" targets; the first that answers wins.
     pub models: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub identity: IdentityConfig,
+}
+
+/// The WebAuthn relying party. Browsers refuse IP addresses as RP IDs, so the UI must be opened at `origin`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdentityConfig {
+    pub rp_id: String,
+    pub origin: String,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            rp_id: "localhost".into(),
+            origin: "http://localhost:7878".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
