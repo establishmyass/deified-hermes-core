@@ -1,8 +1,9 @@
-// M3 acceptance: the owner registers a passkey, signs in, chats with streamed answers and tool
-// results, and interrupts a turn, in Chromium against a real hermesd, hermes-web and MCP tool.
-// The model is a fake OpenAI-compatible server, or a real one with HERMES_LIVE_URL set.
-import { type BrowserContext, type Page, expect, test } from "@playwright/test";
+// M3 acceptance: the owner sets a password, signs in, turns on 2FA, chats with streamed answers
+// and tool results, and interrupts a turn, in Chromium against a real hermesd, hermes-web and MCP
+// tool. The model is a fake OpenAI-compatible server, or a real one with HERMES_LIVE_URL set.
+import { type Page, expect, test } from "@playwright/test";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -145,27 +146,33 @@ async function fakeModel() {
   };
 }
 
-/** A CDP virtual authenticator that holds passkeys and approves every prompt with user verification. */
-async function virtualAuthenticator(context: BrowserContext, page: Page) {
-  const cdp = await context.newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      protocol: "ctap2",
-      transport: "internal",
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
+const PASSWORD = "correct horse battery";
+
+/** The RFC 6238 code (HMAC-SHA-1, 6 digits) of 30-second time step `step`, for a base32 secret. */
+function totp(secret: string, step: number) {
+  const bits = [...secret]
+    .map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0"))
+    .join("");
+  const key = Buffer.from(bits.match(/.{8}/g)!.map((byte) => parseInt(byte, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const h = createHmac("sha1", key).update(counter).digest();
+  return String((h.readUInt32BE(h[19] & 0xf) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
-async function register(page: Page, stack: Stack) {
-  await page.goto(stack.origin);
-  await page.getByLabel("Setup code").fill(stack.setupCode);
-  await page.getByRole("button", { name: "Create passkey" }).click();
-  await expect(page.getByRole("button", { name: "New session" })).toBeVisible();
+async function setUp(page: Page, setupCode: string) {
+  await page.getByLabel("Setup code").fill(setupCode);
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByLabel("Confirm password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Set password" }).click();
+}
+
+async function signIn(page: Page, password: string, code?: string) {
+  // Wait for the sign-in form: the account panel, which it replaces, has a Password field too.
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  await page.getByLabel("Password").fill(password);
+  if (code) await page.getByLabel("Authenticator code").fill(code);
+  await page.getByRole("button", { name: "Sign in" }).click();
 }
 
 test.describe("with a fake model", () => {
@@ -183,20 +190,55 @@ test.describe("with a fake model", () => {
     if (info.status !== info.expectedStatus) console.log(stack.log());
   });
 
-  test("the owner registers, signs in, chats with a tool, and interrupts", async ({ page, context }) => {
-    await virtualAuthenticator(context, page);
-
+  test("the owner sets a password, turns on 2FA, chats with a tool, and interrupts", async ({
+    page,
+    context,
+    browser,
+  }) => {
     await page.goto(stack.origin);
-    await page.getByLabel("Setup code").fill("0000-0000-0000-0000");
-    await page.getByRole("button", { name: "Create passkey" }).click();
+    await setUp(page, "0000-0000-0000-0000");
     await expect(page.getByRole("alert")).toHaveText("wrong setup code");
-    await register(page, stack);
+    await setUp(page, stack.setupCode);
+    await expect(page.getByRole("button", { name: "New session" })).toBeVisible();
     expect(await context.cookies()).toEqual([
       expect.objectContaining({ name: "hermes_token", httpOnly: true, sameSite: "Strict" }),
     ]);
 
     await page.getByRole("button", { name: "Log out" }).click();
-    await page.getByRole("button", { name: "Sign in with passkey" }).click();
+    await expect(page.getByLabel("Authenticator code")).toBeHidden();
+    await signIn(page, "wrong password");
+    await expect(page.getByRole("alert")).toHaveText("wrong password");
+    await signIn(page, PASSWORD);
+    await expect(page.getByRole("button", { name: "New session" })).toBeVisible();
+
+    // A second browser opens the sign-in page while 2FA is still off.
+    const other = await browser.newPage();
+    await other.goto(stack.origin);
+    await expect(other.getByLabel("Password")).toBeVisible();
+
+    // Turn on 2FA with a code computed from the key the page shows, as an authenticator app would.
+    await page.getByRole("button", { name: "Account" }).click();
+    await page.getByRole("button", { name: "Set up 2FA" }).click();
+    await expect(page.getByRole("img", { name: "QR code for your authenticator app" })).toBeVisible();
+    const secret = await page.getByLabel("Or type in this key").inputValue();
+    const step = Math.floor(Date.now() / 30_000);
+    await page.getByLabel("Password").fill(PASSWORD);
+    await page.getByLabel("Authenticator code").fill(totp(secret, step));
+    await page.getByRole("button", { name: "Turn on 2FA" }).click();
+    await expect(page.getByRole("status")).toHaveText("2FA is on.");
+    await expect(page.getByRole("button", { name: "Turn off 2FA" })).toBeVisible();
+
+    // The second browser didn't know: the core asks it for a code.
+    await signIn(other, PASSWORD);
+    await expect(other.getByRole("alert")).toHaveText("enter the 6-digit code from your authenticator app");
+    await expect(other.getByLabel("Authenticator code")).toBeFocused();
+    await other.close();
+
+    // Signing in now takes the password and a code, and each code works once.
+    await page.getByRole("button", { name: "Log out" }).click();
+    await signIn(page, PASSWORD, totp(secret, step));
+    await expect(page.getByRole("alert")).toHaveText("wrong password or code");
+    await signIn(page, PASSWORD, totp(secret, step + 1));
     await page.getByRole("button", { name: "New session" }).click();
 
     const log = page.getByRole("log", { name: "Conversation" });
@@ -255,7 +297,7 @@ test.describe("with a fake model", () => {
     });
     expect(forged.status()).toBe(403);
 
-    // Opened at the listen address, the UI points to the origin, where passkeys work.
+    // Opened at the listen address, the UI points to the origin, the one address it serves.
     await page.goto(stack.origin.replace("localhost", "127.0.0.1"));
     await expect(page.getByRole("link", { name: stack.origin })).toBeVisible();
   });
@@ -272,10 +314,10 @@ test.describe("with a live model", () => {
     await stack?.stop();
   });
 
-  test("one turn", async ({ page, context }, info) => {
+  test("one turn", async ({ page }, info) => {
     test.setTimeout(330_000);
-    await virtualAuthenticator(context, page);
-    await register(page, stack);
+    await page.goto(stack.origin);
+    await setUp(page, stack.setupCode);
     await page.getByRole("button", { name: "New session" }).click();
     await page
       .getByLabel("Message")

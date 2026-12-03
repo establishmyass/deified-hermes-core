@@ -37,6 +37,34 @@ button {
   gap: 0.75rem;
 }
 
+.hint {
+  margin: -0.5rem 0 0;
+  font-size: 0.9em;
+  opacity: 0.8;
+}
+
+.account {
+  grid-area: main;
+  overflow-y: auto;
+  max-width: 28rem;
+  padding: 1rem;
+}
+
+.account h2 {
+  font-size: 1.1rem;
+  margin-top: 0;
+}
+
+.qr {
+  display: block;
+  width: 12rem;
+  margin-bottom: 0.75rem;
+}
+
+.key {
+  font-family: ui-monospace, monospace;
+}
+
 .layout {
   display: grid;
   grid-template: "header header" auto "nav main" 1fr / 16rem 1fr;

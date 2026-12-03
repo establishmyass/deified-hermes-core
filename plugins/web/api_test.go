@@ -25,9 +25,13 @@ var logins = map[string]time.Duration{"T1": time.Hour, "T2": time.Hour, "SHORT":
 func (f *fakeCore) answer(m message) (result any, rerr *rpcError, events []string) {
 	var params struct {
 		Token string `json:"token"`
+		TOTP  string `json:"totp"`
 	}
 	_ = json.Unmarshal(m.Params, &params)
-	if m.Method == "identity.login.finish" {
+	switch {
+	case m.Method == "identity.login" && params.TOTP == "":
+		return nil, &rpcError{-32002, "enter the 6-digit code from your authenticator app"}, nil
+	case m.Method == "identity.login" || m.Method == "identity.setup":
 		return map[string]any{"token": "T1", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}, nil, nil
 	}
 	if m.Method == "identity.logout" {
@@ -118,14 +122,23 @@ func post(t *testing.T, p *plugin, srv *httptest.Server, path, body string, head
 func TestLoginCookieCarriesTheToken(t *testing.T) {
 	p, f, srv := startPlugin(t)
 
-	res := post(t, p, srv, "/api/identity.login.finish", `{"ceremonyId":"c","credential":{}}`, nil)
+	// A login that needs a 2FA code fails with the core's code, so the UI can ask for one.
+	res := post(t, p, srv, "/api/identity.login", `{"password":"pw"}`, nil)
 	body, _ := io.ReadAll(res.Body)
-	if res.StatusCode != 200 || strings.Contains(string(body), "T1") {
-		t.Fatalf("login: %d %s", res.StatusCode, body)
+	if res.StatusCode != 401 || !strings.Contains(string(body), `"code":-32002`) || len(res.Cookies()) != 0 {
+		t.Fatalf("login without a code: %d %s", res.StatusCode, body)
 	}
-	c := res.Cookies()[0]
-	if c.Name != tokenCookie || c.Value != "T1" || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("cookie %+v", c)
+
+	for _, method := range []string{"identity.setup", "identity.login"} {
+		res := post(t, p, srv, "/api/"+method, `{"setupCode":"c","password":"pw","totp":"123456"}`, nil)
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != 200 || strings.Contains(string(body), "T1") {
+			t.Fatalf("%s: %d %s", method, res.StatusCode, body)
+		}
+		c := res.Cookies()[0]
+		if c.Name != tokenCookie || c.Value != "T1" || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
+			t.Fatalf("%s cookie %+v", method, c)
+		}
 	}
 
 	cookie := map[string]string{"Cookie": tokenCookie + "=T1"}
@@ -159,7 +172,7 @@ func TestLoginCookieCarriesTheToken(t *testing.T) {
 func TestOnlyTheOriginsHostIsServed(t *testing.T) {
 	p, f, srv := startPlugin(t)
 	evil := map[string]string{"Host": "evil.example:7878", "Origin": "http://evil.example:7878", "Sec-Fetch-Site": "same-origin"}
-	if res := post(t, p, srv, "/api/identity.login.begin", `{}`, evil); res.StatusCode != http.StatusMisdirectedRequest {
+	if res := post(t, p, srv, "/api/identity.login", `{"password":"pw"}`, evil); res.StatusCode != http.StatusMisdirectedRequest {
 		t.Fatalf("rebinding request: %d", res.StatusCode)
 	}
 	if len(f.seen()) != 0 {

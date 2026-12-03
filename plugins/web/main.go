@@ -39,7 +39,7 @@ func (e *rpcError) Error() string { return e.Message }
 type plugin struct {
 	core *core
 	hub  hub
-	// origin is where the owner signs in (hermes.toml [identity] origin). Passkeys work only there.
+	// origin is where the owner signs in (hermes.toml [identity] origin), the only host served.
 	origin *url.URL
 	ln     net.Listener
 	srv    *http.Server
