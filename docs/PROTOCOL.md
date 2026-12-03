@@ -22,6 +22,10 @@ so there is no socket and no token.
 4. To stop the plugin, the core closes the plugin's stdin. The plugin must exit within
    5 s or it is killed.
 
+When the core stops waiting for a request it sent (a timeout, or an interrupted turn), it
+sends MCP's `notifications/cancelled` `{requestId}` to every kind of plugin. The plugin should
+stop that work; a late reply is ignored.
+
 ### `initialize` (core → plugin, `hermes/0`)
 
 ```json
@@ -76,7 +80,11 @@ full text.
 
 A session runs one turn at a time: `turn.submit` fails while one is running.
 `turn.interrupt` stops it at once; tool calls it left unanswered are answered with a
-placeholder the next time the transcript is sent to a model.
+placeholder the next time the transcript is sent to a model. A tool call in flight is
+cancelled as above: code-tools kills a running `run_command` and its process group within
+about 10 ms. What already happened stays done: a file already written, or output a command
+already produced. A process the command moved out of its group (`setsid`) lives on, inside
+the sandbox, until the plugin stops. A third-party MCP server may ignore the cancel.
 
 V1 has a single user, so every call acts as the owner. `identity.*` arrives in M3.
 

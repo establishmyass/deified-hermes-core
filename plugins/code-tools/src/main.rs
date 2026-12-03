@@ -8,7 +8,7 @@ use std::io::{BufRead, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const PROTOCOL: &str = "2025-06-18";
@@ -18,6 +18,10 @@ const KEEP: usize = 16 * 1024;
 const DEFAULT_TIMEOUT: u64 = 60;
 /// Stays under hermesd's 120 s tool-call timeout.
 const MAX_TIMEOUT: u64 = 110;
+
+/// The request being handled, and the ids hermesd gave up on (MCP `notifications/cancelled`).
+/// A command running for a cancelled request is killed.
+static REQUESTS: Mutex<(Value, Vec<Value>)> = Mutex::new((Value::Null, Vec::new()));
 
 type Run = fn(&Path, &Value) -> Result<String, String>;
 
@@ -96,11 +100,34 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Requests run one at a time; this thread keeps reading so a cancel reaches a running command.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let msg = serde_json::from_str::<Value>(&line);
+            if let Ok(m) = &msg
+                && m["method"] == "notifications/cancelled"
+            {
+                REQUESTS
+                    .lock()
+                    .unwrap()
+                    .1
+                    .push(m["params"]["requestId"].clone());
+            } else if tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
     let mut out = std::io::stdout().lock();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&root, &msg),
+    for msg in rx {
+        let reply = match msg {
+            Ok(msg) => {
+                REQUESTS.lock().unwrap().0 = msg["id"].clone();
+                let reply = handle(&root, &msg);
+                REQUESTS.lock().unwrap().1.retain(|id| *id != msg["id"]);
+                reply
+            }
             Err(_) => Some(error(Value::Null, -32700, "parse error")),
         };
         if let Some(reply) = reply
@@ -279,6 +306,7 @@ enum Ended {
     Exit(i32),
     Signal(i32),
     TimedOut(u64),
+    Cancelled,
 }
 
 impl std::fmt::Display for Ended {
@@ -287,12 +315,14 @@ impl std::fmt::Display for Ended {
             Ended::Exit(c) => write!(f, "exit code {c}"),
             Ended::Signal(s) => write!(f, "killed by signal {s}"),
             Ended::TimedOut(s) => write!(f, "timed out after {s}s and was killed"),
+            Ended::Cancelled => write!(f, "cancelled by hermesd and killed"),
         }
     }
 }
 
-/// Runs `cmd` in the workspace with stdout and stderr merged. When it exits or times out, its
-/// whole process group is killed, so background jobs it left behind can't hold the output open.
+/// Runs `cmd` in the workspace with stdout and stderr merged. When it exits, times out or its
+/// request is cancelled, its whole process group is killed, so background jobs it left behind
+/// can't hold the output open or keep changing the workspace.
 fn run(root: &Path, mut cmd: Command, secs: u64) -> Result<(String, Ended), String> {
     let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     let mut child = cmd
@@ -315,12 +345,22 @@ fn run(root: &Path, mut cmd: Command, secs: u64) -> Result<(String, Ended), Stri
     });
     let mut out = Output::default();
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let exited = loop {
+    let ended = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break Some(s);
+            break match (s.code(), s.signal()) {
+                (Some(c), _) => Ended::Exit(c),
+                (None, sig) => Ended::Signal(sig.unwrap_or(0)),
+            };
         }
         if Instant::now() >= deadline {
-            break None;
+            break Ended::TimedOut(secs);
+        }
+        let cancelled = {
+            let (current, cancelled) = &*REQUESTS.lock().unwrap();
+            cancelled.contains(current)
+        };
+        if cancelled {
+            break Ended::Cancelled;
         }
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(chunk) => out.push(&chunk),
@@ -332,16 +372,7 @@ fn run(root: &Path, mut cmd: Command, secs: u64) -> Result<(String, Ended), Stri
     };
     // SAFETY: kill(2) on our own child's process group; no memory is involved.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    let ended = match exited {
-        None => {
-            child.wait().map_err(|e| e.to_string())?;
-            Ended::TimedOut(secs)
-        }
-        Some(s) => match (s.code(), s.signal()) {
-            (Some(c), _) => Ended::Exit(c),
-            (None, sig) => Ended::Signal(sig.unwrap_or(0)),
-        },
-    };
+    child.wait().map_err(|e| e.to_string())?; // reaps it if it was killed above
     // A process that left the group may still hold the pipe; don't wait on it for long.
     let grace = Instant::now() + Duration::from_secs(1);
     while let Ok(chunk) = rx.recv_timeout(grace.saturating_duration_since(Instant::now())) {

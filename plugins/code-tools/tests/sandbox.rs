@@ -145,6 +145,26 @@ async fn grants_open_exactly_what_they_name() {
     proc.shutdown().await;
 }
 
+#[tokio::test]
+async fn interrupting_a_turn_kills_its_running_command() {
+    let ws = repo("cancel");
+    let (proc, tools) = start(&code_tools(), &ws).await;
+    let tools = std::sync::Arc::new(tools);
+    let t = tools.clone();
+    let call = tokio::spawn(async move { run(&t, "sleep 3; touch late").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    call.abort(); // what turn.interrupt does to the turn that is waiting on the call
+
+    // The plugin is free at once, not after the sleep, and the command never finishes.
+    let started = std::time::Instant::now();
+    let (out, failed) = run(&tools, "echo next").await;
+    assert!(!failed && out.starts_with("next"), "{out}");
+    assert!(started.elapsed() < Duration::from_secs(2), "still busy");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!ws.join("late").exists());
+    proc.shutdown().await;
+}
+
 #[test]
 fn refuses_to_start_without_a_sandbox() {
     let ws = repo("refuse");

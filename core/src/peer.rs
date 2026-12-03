@@ -156,6 +156,7 @@ impl Peer {
             .ok_or_else(|| anyhow!("{method}: peer closed"))?
             .insert(id, tx);
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        let _cancel = CancelOnDrop(self, id);
         match rx.await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(anyhow!("{method} failed ({}): {}", e.code, e.message)),
@@ -181,6 +182,22 @@ impl Peer {
 
     fn send(&self, msg: Value) -> Result<()> {
         self.out.send(Some(msg)).map_err(|_| anyhow!("peer closed"))
+    }
+}
+
+/// If a request is dropped before its reply (a timeout, an interrupted turn), tells the peer with
+/// MCP's `notifications/cancelled` so it can stop the work.
+struct CancelOnDrop<'a>(&'a Peer, u64);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap();
+        if pending.as_mut().and_then(|p| p.remove(&self.1)).is_some() {
+            drop(pending);
+            let _ = self
+                .0
+                .notify("notifications/cancelled", json!({"requestId": self.1}));
+        }
     }
 }
 
@@ -230,5 +247,32 @@ mod tests {
 
         right.close();
         assert!(left.request("double", json!({"n": 1})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropped_requests_are_cancelled() {
+        let (a, b) = tokio::io::duplex(4096);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        let (left, _left_in) = Peer::new(ar, aw);
+        let (right, mut right_in) = Peer::new(br, bw);
+
+        // Answered: no cancel follows (the next message is the cancel for the slow one).
+        let fast = left.clone();
+        let answered = tokio::spawn(async move { fast.request("fast", json!({})).await });
+        let m = right_in.recv().await.unwrap();
+        right.respond(m.id.unwrap(), Ok(json!(1))).unwrap();
+        assert_eq!(answered.await.unwrap().unwrap(), json!(1));
+
+        // Given up on: the other side hears which request to stop.
+        let slow = left.clone();
+        let task = tokio::spawn(async move { slow.request("slow", json!({})).await });
+        let m = right_in.recv().await.unwrap();
+        assert_eq!(m.method, "slow");
+        task.abort();
+        let cancel = right_in.recv().await.unwrap();
+        assert_eq!(cancel.method, "notifications/cancelled");
+        assert_eq!(cancel.params["requestId"], m.id.unwrap());
+        assert!(cancel.id.is_none());
     }
 }
