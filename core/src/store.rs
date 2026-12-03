@@ -79,6 +79,18 @@ impl Store {
 
     fn init(db: Connection) -> Result<Self> {
         db.execute_batch(SCHEMA)?;
+        // No turn runs before the store opens, so a turn the log shows unended belonged to a
+        // hermesd that stopped mid-turn. Ending it lets the session take new turns; a second open adds nothing.
+        db.execute(
+            "INSERT INTO events (session_id, turn_id, type, data, at)
+             SELECT session_id, turn_id, 'turn.interrupted', '{}', ?1 FROM events started
+             WHERE type = 'turn.started' AND NOT EXISTS (
+                 SELECT 1 FROM events e
+                 WHERE e.session_id = started.session_id AND e.turn_id = started.turn_id
+                   AND e.type IN ('turn.completed', 'turn.failed', 'turn.interrupted'))
+             ORDER BY seq",
+            [now_ms()],
+        )?;
         Ok(Self { db: Mutex::new(db) })
     }
 
@@ -292,5 +304,59 @@ mod tests {
         assert!(db.execute("UPDATE events SET data = '{}'", []).is_err());
         assert!(db.execute("DELETE FROM events", []).is_err());
         assert!(db.execute("INSERT INTO events (session_id, turn_id, type, data, at) VALUES ('nope', 't', 'x', '{}', 0)", []).is_err());
+    }
+
+    #[test]
+    fn reopening_ends_turns_a_stopped_hermesd_left_running() {
+        let path = std::env::temp_dir().join(format!("hermes-store-{}.db", std::process::id()));
+        let types = |s: &Store, session: &str| -> Vec<(String, String)> {
+            s.events_after(session, 0)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.turn_id, e.kind))
+                .collect()
+        };
+        let pair = |t: &str, k: &str| (t.to_string(), k.to_string());
+        let (a, b) = {
+            let s = Store::open(&path).unwrap();
+            let a = s.create_session("owner", "ws").unwrap();
+            let b = s.create_session("owner", "ws").unwrap();
+            for (session, turn, kind) in [
+                (&a, "done", "turn.started"),
+                (&a, "done", "turn.completed"),
+                (&a, "failed", "turn.started"),
+                (&a, "failed", "turn.failed"),
+                (&a, "stopped", "turn.started"),
+                (&a, "stopped", "turn.interrupted"),
+                (&a, "cut", "turn.started"),
+                (&a, "cut", "message.completed"),
+                (&b, "cut2", "turn.started"),
+            ] {
+                s.append(session, turn, kind, json!({})).unwrap();
+            }
+            (a, b)
+        };
+        // hermesd stopped mid-turn; the next start finds "cut" and "cut2" with no end.
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(
+                types(&s, &a)[6..],
+                [
+                    pair("cut", "turn.started"),
+                    pair("cut", "message.completed"),
+                    pair("cut", "turn.interrupted"),
+                ]
+            );
+            assert_eq!(
+                types(&s, &b),
+                [
+                    pair("cut2", "turn.started"),
+                    pair("cut2", "turn.interrupted")
+                ]
+            );
+        }
+        for f in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{f}", path.display()));
+        }
     }
 }

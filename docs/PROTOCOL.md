@@ -106,6 +106,7 @@ full text.
 | `turn.interrupted` | yes | `{}` |
 
 A session runs one turn at a time: `turn.submit` fails while one is running.
+A turn still running when hermesd stops gets its `turn.interrupted` when hermesd next starts.
 `turn.interrupt` stops it at once; tool calls it left unanswered are answered with a
 placeholder the next time the transcript is sent to a model. A tool call in flight is
 cancelled as above: code-tools kills a running `run_command` and its process group within
