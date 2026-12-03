@@ -34,7 +34,7 @@ stop that work; a late reply is ignored.
 ```
 
 `config` is the manifest's `[config]` table. `origin` is `[identity] origin` from
-`hermes.toml`, the one address where passkeys work. The web channel serves only requests
+`hermes.toml`, the address where the owner opens the UI. The web channel serves only requests
 whose `Host` is that origin's host, which turns away DNS-rebinding pages, and answers any
 other host with 421 and a link to the origin. The reply must echo the protocol version
 and the plugin's kind:
@@ -48,10 +48,10 @@ JSON-RPC `error`, and the core treats the plugin as failed.
 
 ## Channel methods (channel → core)
 
-Every method except `identity.*` takes a `token` param: a login token from
-`identity.login.finish` or `identity.register.finish`. The call acts as the token's user
-and sees only that user's sessions. A missing, unknown or expired token fails with
-error code `-32001`.
+Every method except `identity.status`, `identity.setup`, `identity.login` and
+`identity.logout` takes a `token` param: a login token from `identity.setup` or
+`identity.login`. The call acts as the token's user and sees only that user's sessions.
+A missing, unknown or expired token fails with error code `-32001`.
 
 | Method | Params | Result |
 |---|---|---|
@@ -63,28 +63,39 @@ error code `-32001`.
 
 ### Identity methods
 
-The core owns identity. Passkeys are checked with WebAuthn against the relying party in
-`hermes.toml` (`[identity] rp_id` and `origin`). The channel passes the browser's WebAuthn
-JSON through unchanged. `options` is `{publicKey}`, and `publicKey` is ready for
-`PublicKeyCredential.parseCreationOptionsFromJSON` or `parseRequestOptionsFromJSON`.
-`credential` is the result of `PublicKeyCredential.toJSON()`.
+The core owns identity. The owner signs in with a password and, once they turn it on, a
+6-digit code from an authenticator app (TOTP, RFC 6238).
 
 | Method | Params | Result |
 |---|---|---|
-| `identity.status` | `{token?}` | `{registered, authenticated}` |
-| `identity.register.begin` | `{setupCode}` | `{ceremonyId, options}` |
-| `identity.register.finish` | `{ceremonyId, credential}` | `{token, expiresAt}` |
-| `identity.login.begin` | `{}` | `{ceremonyId, options}` |
-| `identity.login.finish` | `{ceremonyId, credential}` | `{token, expiresAt}` |
+| `identity.status` | `{token?}` | `{needsSetup, totpEnabled, authenticated}` |
+| `identity.setup` | `{setupCode, password}` | `{token, expiresAt}` |
+| `identity.login` | `{password, totp?}` | `{token, expiresAt}` |
 | `identity.logout` | `{token}` | `{}` |
+| `identity.totp.begin` | `{token}` | `{secret, uri}` |
+| `identity.totp.enable` | `{token, password, code}` | `{}` |
+| `identity.totp.disable` | `{token, password, code}` | `{}` |
 
-- While no passkey exists, hermesd prints a one-time setup code to stderr at startup.
-  `identity.register.begin` needs that code. A successful registration retires the code,
-  so V1 registers exactly one passkey.
-- A ceremony is finished at most once and expires after 5 minutes.
+- While the owner has no password, hermesd prints a one-time setup code to stderr at
+  startup. `identity.setup` needs that code and a password of at least 12 characters.
+  It retires the code and logs the owner in. The core stores the password as an argon2id hash.
+- With 2FA on, `identity.login` needs `totp`, the code the app shows. Without it the call
+  fails with `-32002` before the password is checked. The channel then asks for the code.
+- `identity.totp.begin` returns a new base32 `secret` and its
+  `otpauth://totp/Deified%20Hermes:owner?secret=…&issuer=Deified%20Hermes` URI for a QR
+  code. Nothing changes until `identity.totp.enable` confirms that secret with the password
+  and a code from it. `identity.totp.disable` takes the password and a current code. A
+  stolen token alone can't change 2FA.
+- Codes use HMAC-SHA-1, 6 digits and 30-second steps. The core accepts the code of the
+  current step and of the steps on either side. Each code works once: after a code is
+  accepted, codes of its step and of earlier steps fail.
+- A wrong setup code, password or 2FA code fails with `-32001`, the same code as a bad
+  token. With 2FA on, a wrong password and a wrong code get the same message.
+- After 5 such failures within a minute, every check fails with `-32001` and a message
+  that says how many seconds to wait. The limit is held in memory and counts failures from
+  all clients together.
 - A login token is 256 random bits. The core stores only its SHA-256 hash. It expires
   after 7 days or at `identity.logout`. `expiresAt` is in Unix milliseconds.
-- A rejected setup code or passkey fails with `-32001`, the same code as a bad token.
 
 ### `event` notification (core → channel)
 

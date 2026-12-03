@@ -79,9 +79,16 @@ Third-party MCP servers in any language can be mounted as tool plugins.
 
 ### Core components
 
-- **Identity**: V1 has one owner. Login is by passkey. The first passkey needs a
-  one-time setup code that hermesd prints at startup. Recovery codes come after V1.
-  Channels pass a login token on every call; the core stores only its hash.
+- **Identity**: V1 has one owner, who signs in with a password. Setting the first password
+  needs a one-time setup code that hermesd prints at startup. From the UI's account panel
+  the owner can turn on two-factor codes from an authenticator app (TOTP). Turning 2FA on
+  or off asks for the password again. After five failed checks within a minute, the next
+  check waits until the oldest failure is a minute old. Channels pass a login token on
+  every call; the core stores only its hash. Passkeys were dropped because Linux browsers
+  have no built-in authenticator; they may return as an option. To reset a lost password
+  or authenticator, stop hermesd, run `sqlite3 <data_dir>/hermes.db 'DELETE FROM owner'`
+  and start it again. It signs out every browser and prints a new setup code. Sessions
+  stay, because the owner's user id never changes.
 - **Policy**: each plugin's manifest declares its capabilities: filesystem paths,
   network egress, secrets, exec, approval-required actions. The core denies anything
   undeclared. Approval-required actions are declared now but enforced after V1.
@@ -164,7 +171,7 @@ friends: a toolchain installed elsewhere (say `~/.cargo`) needs an `fs` grant.
 | M0 | Protocol + manifest spec, repo skeleton | Spec reviewed; core, channel and plugin build in CI |
 | M1 | Core: event log, agent loop, router with one provider | A test channel runs a full turn with a fake tool |
 | M2 | Plugin supervisor + sandboxed code-tools plugin | The agent edits a file and runs tests in a sandboxed repo |
-| M3 | Go web channel + UI, passkey login | Owner codes through the browser end to end |
+| M3 | Go web channel + UI, password login with optional 2FA | Owner codes through the browser end to end |
 
 V1 = M0–M3. After V1: approval prompts, spending limits and usage view, then a week
 of real daily use.
@@ -178,6 +185,6 @@ of real daily use.
   WebSocket. Events flow one way, and `EventSource` reconnects by itself and resumes
   after the last `seq` it received. A stream ends when its login does (logout or expiry),
   and the reconnect then finds the browser signed out.
-- The core owns identity: passkeys, logins, and the user behind each call. A channel
-  relays the WebAuthn ceremony and holds the token. The web channel keeps the token in
-  an HttpOnly, SameSite=Strict cookie.
+- The core owns identity: the password, 2FA, logins, and the user behind each call. A
+  channel relays the password and codes and holds the token. The web channel keeps the
+  token in an HttpOnly, SameSite=Strict cookie.
