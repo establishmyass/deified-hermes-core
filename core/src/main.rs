@@ -95,6 +95,8 @@ async fn run() -> Result<()> {
         running.push(proc);
     }
 
+    // Behind a reverse proxy the channel listens on loopback, yet browsers arrive from elsewhere.
+    exposed |= !identity::origin_is_local(&cfg.identity.origin);
     let identity = Arc::new(Identity::new(&store, exposed)?);
     match identity.setup_code() {
         Some(code) => eprintln!(

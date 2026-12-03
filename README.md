@@ -48,7 +48,10 @@ Press Ctrl-C to stop hermesd.
 The web channel listens on `127.0.0.1` by default, so only this machine can reach the
 page, and until you create the account anyone on this machine can. If its `listen` address
 in `plugins/web/plugin.toml` lets other machines in (such as `0.0.0.0`), hermesd instead
-prints a one-time setup code at startup, and creating the account asks for it.
+prints a one-time setup code at startup, and creating the account asks for it. The same
+happens when `[identity] origin` in `hermes.toml` is not `localhost`, as behind an HTTPS
+proxy. A tunnel that forwards to `localhost` unchanged (such as `ssh -R`) can't be
+detected, so create your account before you open one.
 
 **Account**, then **Sign out everywhere**, ends every login, this browser's too. Use it if
 someone else may have signed in.

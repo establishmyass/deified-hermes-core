@@ -84,8 +84,9 @@ it on, a 6-digit code from an authenticator app (TOTP, RFC 6238).
 - `identity.setup` creates the account: a username of 1 to 64 characters (trimmed) and a
   password of at least 12. It logs the owner in. The core stores the password as an
   argon2id hash. Once the account exists, `identity.setup` fails with `-32000`.
-- Creating the account needs a `setupCode` only when some channel's `listen` (from its
-  `initialize` reply) is not a loopback address: 127.0.0.0/8, `::1` or `localhost`. Then
+- Creating the account needs a `setupCode` when some channel's `listen` (from its
+  `initialize` reply) is not a loopback address (127.0.0.0/8, `::1` or `localhost`), or
+  when `[identity] origin` names any other host, as it does behind a reverse proxy. Then
   hermesd prints a one-time setup code to stderr at startup. Otherwise anyone on this
   machine can create the account, and hermesd prints where to open the UI instead.
   `needsSetupCode` says which applies.

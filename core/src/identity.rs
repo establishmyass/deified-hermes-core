@@ -315,6 +315,22 @@ pub fn is_loopback(listen: &str) -> bool {
             .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
 }
 
+/// True when `origin` (scheme://host[:port]) names this machine: `localhost` or a loopback IP.
+/// A reverse proxy reaches the channel over loopback, so the origin, not the socket, says
+/// where the owner's browser actually comes from.
+pub fn origin_is_local(origin: &str) -> bool {
+    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map_or("", |(h, _)| h),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// The RFC 6238 code of time step `step`: HMAC-SHA-1, 6 digits.
 fn totp(secret: &[u8], step: u64) -> String {
     let mut mac = Hmac::<Sha1>::new_from_slice(secret).expect("HMAC takes keys of any length");
@@ -501,6 +517,42 @@ mod tests {
         id.login(&store, " aDA ", PASSWORD, Some("ignored while 2FA is off"))
             .unwrap();
         assert!(!id.totp_enabled(&store).unwrap());
+    }
+
+    #[test]
+    fn only_a_localhost_origin_counts_as_local() {
+        for o in [
+            "http://localhost:7878",
+            "http://LOCALHOST",
+            "http://127.0.0.1:7878",
+            "http://[::1]:7878/",
+        ] {
+            assert!(origin_is_local(o), "{o}");
+        }
+        // A reverse proxy forwards these to a loopback listener; they must still need the setup code.
+        for o in [
+            "https://hermes.example.com",
+            "http://hermes.test:7923",
+            "http://10.9.9.1:7923",
+            "http://localhost.evil.com",
+            "http://[::]:7878",
+            "",
+        ] {
+            assert!(!origin_is_local(o), "{o}");
+        }
+    }
+
+    #[test]
+    fn a_new_totp_key_accepts_its_first_code() {
+        let store = Store::open_in_memory().unwrap();
+        let id = Identity::new(&store, false).unwrap();
+        id.setup(&store, None, USERNAME, PASSWORD).unwrap();
+        store.set_totp_secret(Some(b"first key")).unwrap();
+        assert!(store.use_totp_step(100).unwrap());
+        // Disabled and re-enabled within the same step: the new key starts fresh.
+        store.set_totp_secret(None).unwrap();
+        store.set_totp_secret(Some(b"second key")).unwrap();
+        assert!(store.use_totp_step(100).unwrap());
     }
 
     #[test]

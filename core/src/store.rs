@@ -243,7 +243,14 @@ impl Store {
         self.db
             .lock()
             .unwrap()
-            .execute("UPDATE owner SET totp_secret = ?1 WHERE id = 1", [secret])?;
+            // Turning 2FA off resets the replay guard, so the next key's first code isn't refused
+            // as already used. Turning it on keeps the step the confirming code just spent.
+            .execute(
+                "UPDATE owner SET totp_secret = ?1,
+                     totp_step = CASE WHEN ?1 IS NULL THEN 0 ELSE totp_step END
+                 WHERE id = 1",
+                [secret],
+            )?;
         Ok(())
     }
 
