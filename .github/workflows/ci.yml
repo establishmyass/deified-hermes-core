@@ -23,4 +23,7 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install Chromium for the browser test
+        working-directory: plugins/web/ui
+        run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium-headless-shell
       - run: ./scripts/check.sh
