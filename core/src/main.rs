@@ -52,10 +52,10 @@ async fn run() -> Result<()> {
         .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     restrict(&cfg.data_dir)?;
     let store = Store::open(&cfg.data_dir.join("hermes.db"))?;
-    let identity = Arc::new(Identity::new(&cfg.identity, &store)?);
+    let identity = Arc::new(Identity::new(&store)?);
     if let Some(code) = identity.setup_code() {
         eprintln!(
-            "hermesd: no passkey yet; register one at {} with setup code {code}",
+            "hermesd: no owner password yet; set one at {} with setup code {code}",
             cfg.identity.origin
         );
     }

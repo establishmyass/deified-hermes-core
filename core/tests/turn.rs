@@ -148,7 +148,7 @@ async fn start_core(base_url: &str, model: &str) -> (Channel, UnboundedReceiver<
     ))
     .unwrap();
     let store = Store::open_in_memory().unwrap();
-    let identity = Arc::new(Identity::new(&cfg.identity, &store).unwrap());
+    let identity = Arc::new(Identity::new(&store).unwrap());
     let agent = Agent::new(store, Router::new(&cfg).unwrap(), echo_tool().await);
     let token = identity.issue_login(agent.store(), "owner").unwrap().token;
     let ((core_side, core_in), (peer, rx)) = pipe();
@@ -414,14 +414,24 @@ async fn calls_need_a_login() {
     let unauthenticated = |r: anyhow::Result<Value>| r.unwrap_err().to_string().contains("-32001");
     assert_eq!(
         req(&ch, "identity.status", json!({})).await.unwrap(),
-        json!({"registered": false, "authenticated": true})
+        json!({"needsSetup": true, "totpEnabled": false, "authenticated": true})
     );
-    // Logging in needs a passkey, and registering the first one needs the setup code.
+    // Logging in needs a password, and setting it needs the setup code.
     assert!(unauthenticated(
-        req(&ch, "identity.login.begin", json!({})).await
+        req(
+            &ch,
+            "identity.login",
+            json!({"password": "correct horse battery"})
+        )
+        .await
     ));
     assert!(unauthenticated(
-        req(&ch, "identity.register.begin", json!({"setupCode": "nope"})).await
+        req(
+            &ch,
+            "identity.setup",
+            json!({"setupCode": "nope", "password": "correct horse battery"})
+        )
+        .await
     ));
 
     req(&ch, "identity.logout", json!({})).await.unwrap();
@@ -429,9 +439,24 @@ async fn calls_need_a_login() {
         req(&ch, "session.create", json!({"workspaceId": "ws"})).await
     ));
     ch.token = "forged".into();
-    assert!(unauthenticated(
-        req(&ch, "session.list", json!({"workspaceId": "ws"})).await
-    ));
+    // Every method but identity.{status,setup,login,logout} needs a login, 2FA changes included.
+    for method in [
+        "session.create",
+        "session.list",
+        "turn.submit",
+        "turn.interrupt",
+        "events.subscribe",
+        "identity.totp.begin",
+        "identity.totp.enable",
+        "identity.totp.disable",
+    ] {
+        let params = json!({"workspaceId": "default", "sessionId": "s", "turnId": "t",
+            "input": {"text": "x"}, "afterSeq": 0, "password": "correct horse battery", "code": "123456"});
+        assert!(
+            unauthenticated(req(&ch, method, params).await),
+            "{method} ran without a login"
+        );
+    }
     assert_eq!(
         req(&ch, "identity.status", json!({})).await.unwrap()["authenticated"],
         false

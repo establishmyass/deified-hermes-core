@@ -1,4 +1,4 @@
-//! Append-only event log, sessions, and the owner's passkeys and logins, in SQLite.
+//! Append-only event log, sessions, and the owner's password, 2FA secret and logins, in SQLite.
 //! The log is the source of truth for history.
 
 use anyhow::{Result, bail};
@@ -29,11 +29,11 @@ CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
-CREATE TABLE IF NOT EXISTS credentials (
-    id         BLOB PRIMARY KEY,  -- WebAuthn credential id
-    user_id    TEXT NOT NULL,
-    passkey    TEXT NOT NULL,     -- webauthn-rs Passkey, as JSON
-    created_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS owner (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),  -- V1 has one owner
+    password_hash TEXT NOT NULL,                       -- argon2id, as a PHC string
+    totp_secret   BLOB,                                -- NULL while 2FA is off
+    totp_step     INTEGER NOT NULL DEFAULT 0           -- the last 30 s step whose code was accepted
 );
 CREATE TABLE IF NOT EXISTS logins (
     token_hash BLOB PRIMARY KEY,  -- SHA-256 of the token; the token itself is never stored
@@ -186,45 +186,56 @@ impl Store {
     }
 }
 
-/// Passkeys and logins. The logic lives in `identity.rs`.
+/// The owner's password hash and 2FA secret.
+pub struct Owner {
+    pub password_hash: String,
+    pub totp_secret: Option<Vec<u8>>,
+}
+
+/// The owner and logins. The logic lives in `identity.rs`.
 impl Store {
-    pub fn has_credentials(&self) -> Result<bool> {
-        let db = self.db.lock().unwrap();
-        Ok(
-            db.query_row("SELECT EXISTS (SELECT 1 FROM credentials)", [], |r| {
-                r.get(0)
-            })?,
-        )
-    }
-
-    /// Every stored passkey, as JSON.
-    pub fn passkeys(&self) -> Result<Vec<String>> {
-        let db = self.db.lock().unwrap();
-        let mut stmt = db.prepare("SELECT passkey FROM credentials")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// The user and passkey JSON of a credential.
-    pub fn credential(&self, id: &[u8]) -> Result<Option<(String, String)>> {
+    /// None until the owner sets a password.
+    pub fn owner(&self) -> Result<Option<Owner>> {
         let db = self.db.lock().unwrap();
         Ok(db
             .query_row(
-                "SELECT user_id, passkey FROM credentials WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT password_hash, totp_secret FROM owner WHERE id = 1",
+                [],
+                |r| {
+                    Ok(Owner {
+                        password_hash: r.get(0)?,
+                        totp_secret: r.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }
 
-    /// Adds a passkey, or replaces the stored copy of one (its signature counter changes on every login).
-    pub fn put_credential(&self, id: &[u8], user_id: &str, passkey: &str) -> Result<()> {
+    /// Fails if the owner exists already.
+    pub fn create_owner(&self, password_hash: &str) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "INSERT INTO credentials (id, user_id, passkey, created_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (id) DO UPDATE SET passkey = excluded.passkey",
-            params![id, user_id, passkey, now_ms()],
+            "INSERT INTO owner (id, password_hash) VALUES (1, ?1)",
+            [password_hash],
         )?;
         Ok(())
+    }
+
+    /// Turns 2FA on with `secret`, or off with None.
+    pub fn set_totp_secret(&self, secret: Option<&[u8]>) -> Result<()> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE owner SET totp_secret = ?1 WHERE id = 1", [secret])?;
+        Ok(())
+    }
+
+    /// Spends the code of TOTP time step `step`. False if it, or a later step's code, was spent already.
+    pub fn use_totp_step(&self, step: i64) -> Result<bool> {
+        let changed = self.db.lock().unwrap().execute(
+            "UPDATE owner SET totp_step = ?1 WHERE id = 1 AND totp_step < ?1",
+            [step],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Records a login and drops expired ones.
@@ -253,6 +264,11 @@ impl Store {
     pub fn remove_login(&self, token_hash: &[u8]) -> Result<()> {
         let db = self.db.lock().unwrap();
         db.execute("DELETE FROM logins WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
+    }
+
+    pub fn remove_logins(&self) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM logins", [])?;
         Ok(())
     }
 }
