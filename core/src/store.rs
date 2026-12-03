@@ -1,4 +1,5 @@
-//! Append-only event log and sessions, in SQLite. The log is the source of truth for history.
+//! Append-only event log, sessions, and the owner's passkeys and logins, in SQLite.
+//! The log is the source of truth for history.
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -28,6 +29,17 @@ CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TABLE IF NOT EXISTS credentials (
+    id         BLOB PRIMARY KEY,  -- WebAuthn credential id
+    user_id    TEXT NOT NULL,
+    passkey    TEXT NOT NULL,     -- webauthn-rs Passkey, as JSON
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS logins (
+    token_hash BLOB PRIMARY KEY,  -- SHA-256 of the token; the token itself is never stored
+    user_id    TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 ";
 
 /// One entry of the log. `seq` is None for transient events (deltas) that are streamed but never stored.
@@ -159,6 +171,77 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// Passkeys and logins. The logic lives in `identity.rs`.
+impl Store {
+    pub fn has_credentials(&self) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        Ok(
+            db.query_row("SELECT EXISTS (SELECT 1 FROM credentials)", [], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    /// Every stored passkey, as JSON.
+    pub fn passkeys(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db.prepare("SELECT passkey FROM credentials")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The user and passkey JSON of a credential.
+    pub fn credential(&self, id: &[u8]) -> Result<Option<(String, String)>> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row(
+                "SELECT user_id, passkey FROM credentials WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Adds a passkey, or replaces the stored copy of one (its signature counter changes on every login).
+    pub fn put_credential(&self, id: &[u8], user_id: &str, passkey: &str) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "INSERT INTO credentials (id, user_id, passkey, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET passkey = excluded.passkey",
+            params![id, user_id, passkey, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Records a login and drops expired ones.
+    pub fn add_login(&self, token_hash: &[u8], user_id: &str, expires_at: i64) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM logins WHERE expires_at <= ?1", [now_ms()])?;
+        db.execute(
+            "INSERT INTO logins (token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
+            params![token_hash, user_id, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// The user of a login that has not expired.
+    pub fn login_user(&self, token_hash: &[u8]) -> Result<Option<String>> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row(
+                "SELECT user_id FROM logins WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now_ms()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn remove_login(&self, token_hash: &[u8]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM logins WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
     }
 }
 

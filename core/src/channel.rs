@@ -1,8 +1,9 @@
 //! Serves the hermes/0 channel methods (docs/PROTOCOL.md) to one connected channel plugin.
 
-use crate::agent::{Agent, OWNER, WORKSPACE};
+use crate::agent::{Agent, WORKSPACE};
+use crate::identity::{Denied, Identity, Login};
 use crate::peer::{Incoming, Peer, RpcError};
-use crate::store::Event;
+use crate::store::{Event, Store};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -12,7 +13,12 @@ use tokio::sync::{broadcast, mpsc};
 /// session id -> highest stored seq already sent to this channel
 type Subs = Arc<Mutex<HashMap<String, i64>>>;
 
-pub async fn serve(agent: Arc<Agent>, peer: Peer, mut incoming: mpsc::UnboundedReceiver<Incoming>) {
+pub async fn serve(
+    agent: Arc<Agent>,
+    identity: Arc<Identity>,
+    peer: Peer,
+    mut incoming: mpsc::UnboundedReceiver<Incoming>,
+) {
     let subs: Subs = Arc::default();
     let forwarder = {
         let (agent, peer, subs) = (agent.clone(), peer.clone(), subs.clone());
@@ -34,7 +40,7 @@ pub async fn serve(agent: Arc<Agent>, peer: Peer, mut incoming: mpsc::UnboundedR
         })
     };
     while let Some(m) = incoming.recv().await {
-        let result = handle(&agent, &peer, &subs, &m.method, &m.params);
+        let result = handle(&agent, &identity, &peer, &subs, &m.method, &m.params);
         if let Some(id) = m.id {
             let _ = peer.respond(id, result);
         }
@@ -84,14 +90,83 @@ fn str_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
         .ok_or_else(|| RpcError::invalid_params(format!("missing string param {name:?}")))
 }
 
+/// Identity checks fail as "unauthenticated"; anything else is a plain failure.
+fn fail(e: anyhow::Error) -> RpcError {
+    if e.is::<Denied>() {
+        RpcError::unauthenticated(e)
+    } else {
+        RpcError::failed(e)
+    }
+}
+
+fn credential<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
+    T::deserialize(&params["credential"])
+        .map_err(|e| RpcError::invalid_params(format!("credential: {e}")))
+}
+
+/// The only methods that work without a login token.
+fn handle_identity(
+    identity: &Identity,
+    store: &Store,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let token = params["token"].as_str().unwrap_or_default();
+    let login = |l: Login| json!({"token": l.token, "expiresAt": l.expires_at});
+    match method {
+        "identity.status" => Ok(json!({
+            "registered": identity.registered(),
+            "authenticated": identity.user(store, token).is_ok(),
+        })),
+        "identity.register.begin" => {
+            let (id, options) = identity
+                .register_begin(str_param(params, "setupCode")?)
+                .map_err(fail)?;
+            Ok(json!({"ceremonyId": id, "options": options}))
+        }
+        "identity.register.finish" => identity
+            .register_finish(
+                store,
+                str_param(params, "ceremonyId")?,
+                &credential(params)?,
+            )
+            .map(login)
+            .map_err(fail),
+        "identity.login.begin" => {
+            let (id, options) = identity.login_begin(store).map_err(fail)?;
+            Ok(json!({"ceremonyId": id, "options": options}))
+        }
+        "identity.login.finish" => identity
+            .login_finish(
+                store,
+                str_param(params, "ceremonyId")?,
+                &credential(params)?,
+            )
+            .map(login)
+            .map_err(fail),
+        "identity.logout" => identity
+            .logout(store, token)
+            .map(|()| json!({}))
+            .map_err(fail),
+        _ => Err(RpcError::not_found(method)),
+    }
+}
+
 fn handle(
     agent: &Arc<Agent>,
+    identity: &Identity,
     peer: &Peer,
     subs: &Subs,
     method: &str,
     params: &Value,
 ) -> Result<Value, RpcError> {
     let store = agent.store();
+    if method.starts_with("identity.") {
+        return handle_identity(identity, store, method, params);
+    }
+    let user = &identity
+        .user(store, params["token"].as_str().unwrap_or_default())
+        .map_err(fail)?;
     match method {
         "session.create" => {
             let ws = str_param(params, "workspaceId")?;
@@ -100,12 +175,12 @@ fn handle(
                     "unknown workspace {ws:?}; the only one is {WORKSPACE:?}"
                 )));
             }
-            let id = store.create_session(OWNER, ws).map_err(RpcError::failed)?;
+            let id = store.create_session(user, ws).map_err(RpcError::failed)?;
             Ok(json!({"sessionId": id}))
         }
         "session.list" => {
             let sessions = store
-                .list_sessions(OWNER, str_param(params, "workspaceId")?)
+                .list_sessions(user, str_param(params, "workspaceId")?)
                 .map_err(RpcError::failed)?;
             Ok(json!({"sessions": sessions}))
         }
@@ -116,13 +191,13 @@ fn handle(
                 .filter(|t| !t.trim().is_empty())
                 .ok_or_else(|| RpcError::invalid_params("input.text must be a non-empty string"))?;
             let turn = agent
-                .submit(OWNER, session, text.to_string())
+                .submit(user, session, text.to_string())
                 .map_err(RpcError::failed)?;
             Ok(json!({"turnId": turn}))
         }
         "turn.interrupt" => {
             agent
-                .interrupt(OWNER, str_param(params, "turnId")?)
+                .interrupt(user, str_param(params, "turnId")?)
                 .map_err(RpcError::failed)?;
             Ok(json!({}))
         }
@@ -135,7 +210,7 @@ fn handle(
                 })?,
             };
             store
-                .check_session(OWNER, session)
+                .check_session(user, session)
                 .map_err(RpcError::failed)?;
             // A seq past the end would otherwise hide live events until the log caught up.
             let after = after.min(store.last_seq(session).map_err(RpcError::failed)?);

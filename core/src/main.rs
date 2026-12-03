@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use hermes_core::agent::Agent;
 use hermes_core::channel;
 use hermes_core::config::Config;
+use hermes_core::identity::Identity;
 use hermes_core::manifest::{self, Kind};
 use hermes_core::model::Router;
 use hermes_core::peer::RpcError;
@@ -10,6 +11,7 @@ use hermes_core::store::Store;
 use hermes_core::tools::Tools;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const USAGE: &str = "usage: hermesd [--check] [--config FILE] <plugins-dir>
   --config FILE  default hermes.toml
@@ -50,6 +52,13 @@ async fn run() -> Result<()> {
         .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     restrict(&cfg.data_dir)?;
     let store = Store::open(&cfg.data_dir.join("hermes.db"))?;
+    let identity = Arc::new(Identity::new(&cfg.identity, &store)?);
+    if let Some(code) = identity.setup_code() {
+        eprintln!(
+            "hermesd: no passkey yet; register one at {} with setup code {code}",
+            cfg.identity.origin
+        );
+    }
     let router = Router::new(&cfg)?;
 
     let mut tools = Tools::default();
@@ -88,7 +97,12 @@ async fn run() -> Result<()> {
 
     let agent = Agent::new(store, router, tools);
     for (peer, incoming) in channels {
-        tokio::spawn(channel::serve(agent.clone(), peer, incoming));
+        tokio::spawn(channel::serve(
+            agent.clone(),
+            identity.clone(),
+            peer,
+            incoming,
+        ));
     }
     eprintln!("hermesd: {} plugin(s) running", running.len());
 
