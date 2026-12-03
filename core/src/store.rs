@@ -238,14 +238,14 @@ impl Store {
         Ok(())
     }
 
-    /// The user of a login that has not expired.
-    pub fn login_user(&self, token_hash: &[u8]) -> Result<Option<String>> {
+    /// The user and expiry of a login that has not expired.
+    pub fn login_user(&self, token_hash: &[u8]) -> Result<Option<(String, i64)>> {
         let db = self.db.lock().unwrap();
         Ok(db
             .query_row(
-                "SELECT user_id FROM logins WHERE token_hash = ?1 AND expires_at > ?2",
+                "SELECT user_id, expires_at FROM logins WHERE token_hash = ?1 AND expires_at > ?2",
                 params![token_hash, now_ms()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }

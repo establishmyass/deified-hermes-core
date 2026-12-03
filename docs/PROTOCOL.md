@@ -30,10 +30,13 @@ stop that work; a late reply is ignored.
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize",
- "params":{"protocolVersion":"hermes/0","pluginId":"hermes.web","config":{"listen":"127.0.0.1:7878"}}}
+ "params":{"protocolVersion":"hermes/0","pluginId":"hermes.web","config":{"listen":"127.0.0.1:7878"},"origin":"http://localhost:7878"}}
 ```
 
-`config` is the manifest's `[config]` table. The reply must echo the protocol version
+`config` is the manifest's `[config]` table. `origin` is `[identity] origin` from
+`hermes.toml`, the one address where passkeys work. The web channel serves only requests
+whose `Host` is that origin's host, which turns away DNS-rebinding pages, and answers any
+other host with 421 and a link to the origin. The reply must echo the protocol version
 and the plugin's kind:
 
 ```json
@@ -56,7 +59,7 @@ error code `-32001`.
 | `session.list` | `{token, workspaceId}` | `{sessions:[{sessionId, createdAt}]}` |
 | `turn.submit` | `{token, sessionId, input:{text}}` | `{turnId}` |
 | `turn.interrupt` | `{token, turnId}` | `{}` |
-| `events.subscribe` | `{token, sessionId, afterSeq}` | stored events after `afterSeq`, then live ones, as `event` notifications; `{}` |
+| `events.subscribe` | `{token, sessionId, afterSeq}` | `{events, expiresAt}`: the stored events after `afterSeq`; live ones follow as `event` notifications |
 
 ### Identity methods
 
@@ -90,7 +93,10 @@ JSON through unchanged. `options` is `{publicKey}`, and `publicKey` is ready for
 ```
 
 `seq` is the event-log sequence number. A channel that reconnects resubscribes with
-the last `seq` it saw. Delta events are streamed live but never stored, so they have
+the last `seq` it saw. The stored events come in the `events.subscribe` reply, so a live
+event can't overtake them, but a live event may arrive before that reply or repeat one in
+it: skip any `seq` already seen. `expiresAt` is when the token's login ends; a channel
+ends the stream then, and at `identity.logout`. Delta events are streamed live but never stored, so they have
 `"seq": null` and are not replayed; the `message.completed` that follows carries the
 full text.
 

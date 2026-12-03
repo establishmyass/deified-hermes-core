@@ -68,7 +68,9 @@ async fn run() -> Result<()> {
         let id = &p.manifest.id;
         let (proc, mut incoming) =
             PluginProcess::spawn(p, cfg.workspace.as_deref()).with_context(|| id.clone())?;
-        proc.initialize(p).await.with_context(|| id.clone())?;
+        proc.initialize(p, &cfg.identity.origin)
+            .await
+            .with_context(|| id.clone())?;
         match p.manifest.kind {
             Kind::Tool => {
                 let n = tools

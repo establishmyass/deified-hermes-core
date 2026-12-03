@@ -28,19 +28,14 @@ pub async fn serve(
                 match rx.recv().await {
                     Ok(e) => forward(&peer, &subs, &e),
                     // Fell behind: stored events can be re-read; lost deltas are covered by message.completed.
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let sessions: Vec<String> = subs.lock().unwrap().keys().cloned().collect();
-                        for s in sessions {
-                            let _ = replay(&agent, &peer, &subs, &s, None);
-                        }
-                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => catch_up(&agent, &peer, &subs),
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         })
     };
     while let Some(m) = incoming.recv().await {
-        let result = handle(&agent, &identity, &peer, &subs, &m.method, &m.params);
+        let result = handle(&agent, &identity, &subs, &m.method, &m.params);
         if let Some(id) = m.id {
             let _ = peer.respond(id, result);
         }
@@ -55,32 +50,25 @@ fn forward(peer: &Peer, subs: &Subs, e: &Event) {
     };
     if let Some(seq) = e.seq {
         if seq <= *last {
-            return; // already sent by replay
+            return; // already sent: in a subscribe reply or by catch_up
         }
         *last = seq;
     }
     let _ = peer.notify("event", e.to_wire());
 }
 
-/// Sends stored events after `after` (or after the last one sent). Holds the lock throughout,
-/// so live events can't overtake the replay.
-fn replay(
-    agent: &Agent,
-    peer: &Peer,
-    subs: &Subs,
-    session: &str,
-    after: Option<i64>,
-) -> Result<()> {
-    let mut subs = subs.lock().unwrap();
-    let last = subs.entry(session.to_string()).or_insert(0);
-    if let Some(a) = after {
-        *last = a;
+/// Sends the stored events the channel missed while it lagged behind the agent.
+fn catch_up(agent: &Agent, peer: &Peer, subs: &Subs) {
+    for (session, last) in subs.lock().unwrap().iter_mut() {
+        for e in agent
+            .store()
+            .events_after(session, *last)
+            .unwrap_or_default()
+        {
+            *last = e.seq.unwrap_or(*last);
+            let _ = peer.notify("event", e.to_wire());
+        }
     }
-    for e in agent.store().events_after(session, *last)? {
-        *last = e.seq.unwrap_or(*last);
-        peer.notify("event", e.to_wire())?;
-    }
-    Ok(())
 }
 
 fn str_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
@@ -155,7 +143,6 @@ fn handle_identity(
 fn handle(
     agent: &Arc<Agent>,
     identity: &Identity,
-    peer: &Peer,
     subs: &Subs,
     method: &str,
     params: &Value,
@@ -164,7 +151,7 @@ fn handle(
     if method.starts_with("identity.") {
         return handle_identity(identity, store, method, params);
     }
-    let user = &identity
+    let (user, expires_at) = &identity
         .user(store, params["token"].as_str().unwrap_or_default())
         .map_err(fail)?;
     match method {
@@ -212,10 +199,18 @@ fn handle(
             store
                 .check_session(user, session)
                 .map_err(RpcError::failed)?;
-            // A seq past the end would otherwise hide live events until the log caught up.
-            let after = after.min(store.last_seq(session).map_err(RpcError::failed)?);
-            replay(agent, peer, subs, session, Some(after)).map_err(RpcError::failed)?;
-            Ok(json!({}))
+            // Under the lock `forward` takes, so every event stored after this read goes out live.
+            // Stored events travel in the reply: as notifications, a live one could overtake them.
+            let mut subs = subs.lock().unwrap();
+            if !subs.contains_key(session) {
+                let last = store.last_seq(session).map_err(RpcError::failed)?;
+                subs.insert(session.to_string(), last);
+            }
+            let events = store
+                .events_after(session, after)
+                .map_err(RpcError::failed)?;
+            let events: Vec<Value> = events.iter().map(Event::to_wire).collect();
+            Ok(json!({"events": events, "expiresAt": expires_at}))
         }
         _ => Err(RpcError::not_found(method)),
     }

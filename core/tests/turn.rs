@@ -278,17 +278,23 @@ async fn full_turn_with_tool() {
         "call_1"
     );
 
-    // A channel that (re)connects replays the stored log without the deltas.
-    req(
+    // A channel that (re)connects gets the stored log without the deltas, in the reply, so no
+    // live event can overtake it. The reply also says when the login ends.
+    let r = req(
         &ch,
         "events.subscribe",
         json!({"sessionId": sid, "afterSeq": 0}),
     )
     .await
     .unwrap();
-    let replayed = events_until(&mut rx, 5, false, turn_ended).await;
-    assert_eq!(stored_types(&replayed), stored_types(&events));
+    let replayed = r["events"].as_array().unwrap();
+    assert_eq!(stored_types(replayed), stored_types(&events));
     assert_eq!(replayed.len(), 5);
+    assert!(r["expiresAt"].as_i64().unwrap() > stored[4]["at"].as_i64().unwrap());
+    assert!(
+        rx.try_recv().is_err(),
+        "the replay was also sent as notifications"
+    );
 
     // A subscriber that claims to be ahead of the log still gets new live events.
     let s2 = req(&ch, "session.create", json!({"workspaceId": "default"}))

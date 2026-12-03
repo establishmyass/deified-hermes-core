@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,6 +45,14 @@ func (p *plugin) handler(uiDir string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// Another host name may be a DNS-rebinding page, which passes the cross-origin check.
+		if !strings.EqualFold(r.Host, p.origin.Host) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusMisdirectedRequest)
+			o := html.EscapeString(p.origin.String())
+			_, _ = fmt.Fprintf(w, `<!doctype html><title>Deified Hermes</title><p>Deified Hermes answers only at <a href="%s">%s</a>, where your passkey works. Open that address.</p>`, o, o)
+			return
+		}
 		csrf.ServeHTTP(w, r)
 	})
 }
@@ -99,6 +109,8 @@ func (p *plugin) relay(w http.ResponseWriter, r *http.Request) {
 		res = json.RawMessage(`{}`)
 	case "identity.logout":
 		setToken(w, "", time.Time{})
+		t := token(r)
+		p.hub.end(func(s *stream) bool { return s.token == t })
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -120,17 +132,34 @@ func (p *plugin) events(w http.ResponseWriter, r *http.Request) {
 		afterSeq = n
 	}
 	session := r.URL.Query().Get("session")
-	s := p.hub.add(session)
+	s := p.hub.add(session, token(r))
 	defer p.hub.remove(session, s)
-	// The core sends the replayed events before its reply; they wait in s until the reply allows the stream.
-	if _, err := p.core.call(r.Context(), "events.subscribe",
-		map[string]any{"token": token(r), "sessionId": session, "afterSeq": afterSeq}); err != nil {
+	// Live events wait in s while the core replies with the stored ones, which go out first.
+	res, err := p.core.call(r.Context(), "events.subscribe",
+		map[string]any{"token": s.token, "sessionId": session, "afterSeq": afterSeq})
+	var sub struct {
+		Events    []json.RawMessage `json:"events"`
+		ExpiresAt int64             `json:"expiresAt"`
+	}
+	if err == nil {
+		err = json.Unmarshal(res, &sub)
+	}
+	if err != nil {
 		writeError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
+	for _, e := range sub.Events {
+		_, f := frame(e)
+		if _, err := w.Write(f); err != nil {
+			return
+		}
+	}
+	// The stream ends with its login; the browser's reconnect then finds it signed out.
+	expired := time.NewTimer(time.Until(time.UnixMilli(sub.ExpiresAt)))
+	defer expired.Stop()
 	rc := http.NewResponseController(w)
 	for {
 		frames, gone := s.take()
@@ -144,6 +173,8 @@ func (p *plugin) events(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-s.wake:
+		case <-expired.C:
+			return
 		case <-r.Context().Done():
 			return
 		}
@@ -169,7 +200,6 @@ func writeError(w http.ResponseWriter, err error) {
 
 // maxBacklog bounds the bytes queued for one stream. A client further behind is dropped and
 // reconnects from its last seq.
-// shortcut: a session whose stored history exceeds this can't replay from 0; page the replay when sessions get that long.
 const maxBacklog = 64 << 20
 
 // hub fans the core's events out to the streams watching each session.
@@ -180,6 +210,7 @@ type hub struct {
 
 // stream is one SSE client's queue. Publishing to it never blocks the core connection.
 type stream struct {
+	token  string // the login it was opened with; it ends with that login
 	mu     sync.Mutex
 	frames [][]byte
 	size   int
@@ -187,8 +218,8 @@ type stream struct {
 	wake   chan struct{}
 }
 
-func (h *hub) add(session string) *stream {
-	s := &stream{wake: make(chan struct{}, 1)}
+func (h *hub) add(session, token string) *stream {
+	s := &stream{token: token, wake: make(chan struct{}, 1)}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.subs == nil {
@@ -210,33 +241,40 @@ func (h *hub) remove(session string, s *stream) {
 	}
 }
 
-// publish queues one `event` notification's params for the session's streams, as an SSE frame.
+// frame encodes one event as an SSE frame, and names its session.
 // Stored events carry their seq as the SSE id; deltas have none.
-func (h *hub) publish(params json.RawMessage) {
+func frame(event json.RawMessage) (session string, f []byte) {
 	var e struct {
 		SessionID string `json:"sessionId"`
 		Seq       *int64 `json:"seq"`
 	}
-	if json.Unmarshal(params, &e) != nil {
-		return
-	}
-	frame := fmt.Appendf(nil, "data: %s\n\n", params)
+	_ = json.Unmarshal(event, &e)
+	f = fmt.Appendf(nil, "data: %s\n\n", event)
 	if e.Seq != nil {
-		frame = fmt.Appendf(nil, "id: %d\n%s", *e.Seq, frame)
+		f = fmt.Appendf(nil, "id: %d\n%s", *e.Seq, f)
 	}
+	return e.SessionID, f
+}
+
+// publish queues one `event` notification's params for the session's streams.
+func (h *hub) publish(params json.RawMessage) {
+	session, f := frame(params)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for s := range h.subs[e.SessionID] {
-		s.push(frame, false)
+	for s := range h.subs[session] {
+		s.push(f, false)
 	}
 }
 
-func (h *hub) closeAll() {
+// end ends the streams that match picks.
+func (h *hub) end(match func(*stream) bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, streams := range h.subs {
 		for s := range streams {
-			s.push(nil, true)
+			if match(s) {
+				s.push(nil, true)
+			}
 		}
 	}
 }

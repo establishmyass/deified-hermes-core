@@ -176,7 +176,8 @@ of real daily use.
 - V1 uses MCP tools only; skills come later.
 - The browser talks to the web channel over JSON POST and Server-Sent Events, not a
   WebSocket. Events flow one way, and `EventSource` reconnects by itself and resumes
-  after the last `seq` it received.
+  after the last `seq` it received. A stream ends when its login does (logout or expiry),
+  and the reconnect then finds the browser signed out.
 - The core owns identity: passkeys, logins, and the user behind each call. A channel
   relays the WebAuthn ceremony and holds the token. The web channel keeps the token in
   an HttpOnly, SameSite=Strict cookie.

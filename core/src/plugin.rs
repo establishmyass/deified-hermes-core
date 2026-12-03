@@ -55,8 +55,8 @@ impl PluginProcess {
             .map_err(|_| anyhow!("{method} timed out"))?
     }
 
-    /// Runs the handshake for the plugin's kind.
-    pub async fn initialize(&self, p: &Plugin) -> Result<()> {
+    /// Runs the handshake for the plugin's kind. `origin` is where the owner signs in (hermes/0 only).
+    pub async fn initialize(&self, p: &Plugin, origin: &str) -> Result<()> {
         if p.manifest.kind == Kind::Tool {
             let r = self
                 .request(
@@ -74,7 +74,7 @@ impl PluginProcess {
         let r = self
             .request(
                 "initialize",
-                json!({"protocolVersion": HERMES_PROTOCOL, "pluginId": p.manifest.id, "config": p.manifest.config}),
+                json!({"protocolVersion": HERMES_PROTOCOL, "pluginId": p.manifest.id, "config": p.manifest.config, "origin": origin}),
             )
             .await?;
         ensure!(

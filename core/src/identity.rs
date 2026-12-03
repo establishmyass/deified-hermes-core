@@ -169,8 +169,8 @@ impl Identity {
         self.issue_login(store, &user)
     }
 
-    /// The user a login token belongs to.
-    pub fn user(&self, store: &Store, token: &str) -> Result<String> {
+    /// The user a login token belongs to, and when the login expires (Unix ms).
+    pub fn user(&self, store: &Store, token: &str) -> Result<(String, i64)> {
         store
             .login_user(&hash(token))?
             .ok_or_else(|| denied("not logged in"))
@@ -293,7 +293,10 @@ mod tests {
         );
 
         let login = id.issue_login(&store, "u1").unwrap();
-        assert_eq!(id.user(&store, &login.token).unwrap(), "u1");
+        assert_eq!(
+            id.user(&store, &login.token).unwrap(),
+            ("u1".into(), login.expires_at)
+        );
         assert!(is_denied(id.user(&store, "forged")));
         id.logout(&store, &login.token).unwrap();
         assert!(is_denied(id.user(&store, &login.token)));

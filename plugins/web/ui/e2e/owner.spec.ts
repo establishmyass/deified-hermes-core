@@ -224,6 +224,10 @@ test.describe("with a fake model", () => {
       data: { workspaceId: "default" },
     });
     expect(forged.status()).toBe(403);
+
+    // Opened at the listen address, the UI points to the origin, where passkeys work.
+    await page.goto(stack.origin.replace("localhost", "127.0.0.1"));
+    await expect(page.getByRole("link", { name: stack.origin })).toBeVisible();
   });
 });
 

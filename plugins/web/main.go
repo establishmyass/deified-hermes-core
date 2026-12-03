@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sync"
 	"time"
@@ -38,8 +39,10 @@ func (e *rpcError) Error() string { return e.Message }
 type plugin struct {
 	core *core
 	hub  hub
-	ln   net.Listener
-	srv  *http.Server
+	// origin is where the owner signs in (hermes.toml [identity] origin). Passkeys work only there.
+	origin *url.URL
+	ln     net.Listener
+	srv    *http.Server
 }
 
 func main() {
@@ -48,7 +51,7 @@ func main() {
 	p := &plugin{core: newCore(os.Stdout)}
 	p.serveCore(os.Stdin)
 	// stdin closed: the core is stopping us.
-	p.hub.closeAll()
+	p.hub.end(func(*stream) bool { return true })
 	if p.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -59,7 +62,9 @@ func main() {
 // serveCore handles the core's messages until it closes the stream.
 func (p *plugin) serveCore(r io.Reader) {
 	in := bufio.NewScanner(r)
-	in.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	// shortcut: an events.subscribe reply holds a session's whole stored history on one line, so a
+	// session over 64 MB breaks the connection; page that reply when sessions get that long.
+	in.Buffer(make([]byte, 64*1024), maxBacklog)
 	for in.Scan() {
 		var m message
 		if err := json.Unmarshal(in.Bytes(), &m); err != nil {
@@ -93,6 +98,7 @@ func (p *plugin) handle(m message) (any, *rpcError) {
 	case "initialize":
 		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
+			Origin          string `json:"origin"`
 			Config          struct {
 				Listen string `json:"listen"`
 				UIDir  string `json:"ui_dir"`
@@ -104,9 +110,14 @@ func (p *plugin) handle(m message) (any, *rpcError) {
 		if params.ProtocolVersion != protocol {
 			return nil, &rpcError{-32602, fmt.Sprintf("unsupported protocol %q, want %q", params.ProtocolVersion, protocol)}
 		}
+		origin, err := url.Parse(params.Origin)
+		if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.Host == "" {
+			return nil, &rpcError{-32602, fmt.Sprintf("origin %q must be an http(s) URL", params.Origin)}
+		}
 		if p.ln != nil {
 			return nil, &rpcError{-32600, "already initialized"}
 		}
+		p.origin = origin
 		// Bind now so a taken port fails the handshake instead of failing later.
 		ln, err := net.Listen("tcp", params.Config.Listen)
 		if err != nil {
@@ -121,7 +132,7 @@ func (p *plugin) handle(m message) (any, *rpcError) {
 		}, nil
 	case "initialized":
 		if p.srv != nil {
-			log.Printf("serving http://%s", p.ln.Addr())
+			log.Printf("serving %s", p.origin)
 			go func() {
 				if err := p.srv.Serve(p.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					log.Fatal(err)

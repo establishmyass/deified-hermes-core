@@ -55,7 +55,7 @@ fn code_tools() -> Plugin {
 async fn start(p: &Plugin, workspace: &Path) -> (PluginProcess, Tools) {
     let (proc, mut incoming) = PluginProcess::spawn(p, Some(workspace)).unwrap();
     tokio::spawn(async move { while incoming.recv().await.is_some() {} });
-    proc.initialize(p).await.unwrap();
+    proc.initialize(p, "").await.unwrap();
     let mut tools = Tools::default();
     assert_eq!(
         tools
