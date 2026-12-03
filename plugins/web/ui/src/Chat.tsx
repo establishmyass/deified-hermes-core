@@ -1,4 +1,4 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useReducer, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { call, message, signedOut } from "./api";
 
 type ToolCall = { id: string; name: string; arguments: string };
@@ -65,13 +65,18 @@ function apply(t: Transcript, e: HermesEvent): Transcript {
     case "turn.completed":
       return { ...t, running: null, live: nothingLive };
     case "turn.failed":
-    case "turn.interrupted":
+    case "turn.interrupted": {
+      // What streamed before the turn stopped stays, above the mark; the log never stored it.
+      const { text, reasoning } = t.live;
+      const partial: Item[] =
+        text || reasoning ? [{ kind: "assistant", key: `${key}-partial`, text, reasoning, toolCalls: [] }] : [];
       return {
         ...t,
         running: null,
         live: nothingLive,
         items: [
           ...t.items,
+          ...partial,
           {
             kind: "end",
             key,
@@ -79,6 +84,7 @@ function apply(t: Transcript, e: HermesEvent): Transcript {
           },
         ],
       };
+    }
     default:
       return t; // an event type this UI doesn't know yet
   }
@@ -134,6 +140,12 @@ export function Chat({ sessionId }: { sessionId: string }) {
   const [attempt, setAttempt] = useState(0);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
+  const log = useRef<HTMLElement>(null);
+  // The log follows new output while it is scrolled to the end; scrolling up to read stops that.
+  const pinned = useRef(true);
+  useLayoutEffect(() => {
+    if (pinned.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [transcript]);
 
   useEffect(() => {
     const url = `/api/events?session=${encodeURIComponent(sessionId)}&after=${lastSeq.current}`;
@@ -159,6 +171,7 @@ export function Chat({ sessionId }: { sessionId: string }) {
     e.preventDefault();
     if (transcript.running || !text.trim()) return;
     setError("");
+    pinned.current = true;
     try {
       await call("turn.submit", { sessionId, input: { text } });
       setText("");
@@ -183,14 +196,24 @@ export function Chat({ sessionId }: { sessionId: string }) {
   const { items, running, live } = transcript;
   return (
     <main className="chat">
-      <section className="log" role="log" aria-label="Conversation" aria-busy={running !== null}>
+      <section
+        ref={log}
+        onScroll={(e) => {
+          const l = e.currentTarget;
+          pinned.current = l.scrollHeight - l.scrollTop - l.clientHeight < 40;
+        }}
+        className="log"
+        role="log"
+        aria-label="Conversation"
+        aria-busy={running !== null}
+      >
         {items.map((item) => (
           <Entry key={item.key} item={item} />
         ))}
         {running && (
           <article className="assistant" aria-label="Hermes, writing">
             <Reasoning text={live.reasoning} />
-            <p className="text">{live.text || "…"}</p>
+            <p className="text">{live.text || (live.reasoning ? "Thinking…" : "…")}</p>
           </article>
         )}
       </section>

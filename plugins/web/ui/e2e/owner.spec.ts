@@ -96,9 +96,11 @@ command = ["node", "echo-tool.mjs"]
   };
 }
 
-/** A fake OpenAI-compatible model. A fresh request asks for echo("hi"); after the tool result it
- * answers in two parts a moment apart; a message containing "hang" streams one word, then stalls. */
+/** A fake OpenAI-compatible model. A fresh request reasons a moment, then asks for echo("hi"); after
+ * the tool result it answers in two parts a moment apart; a message containing "hang" streams one
+ * word, then stalls; one containing "long" streams 80 lines, then the rest once `release` is called. */
 async function fakeModel() {
+  let release = () => {};
   const server = http.createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -116,8 +118,15 @@ async function fakeModel() {
       end();
     } else if (String(last.content).includes("hang")) {
       send({ content: "Thinking" });
+    } else if (String(last.content).includes("long")) {
+      send({ content: Array.from({ length: 80 }, (_, i) => `line ${i + 1}\n`).join("") });
+      await new Promise<void>((r) => (release = r));
+      send({ content: "the end" });
+      send({}, "stop");
+      end();
     } else {
       send({ reasoning_content: "Use echo." });
+      await new Promise((r) => setTimeout(r, 1000));
       send({ tool_calls: [{ index: 0, id: "call_1", function: { name: "echo", arguments: '{"text":"hi"}' } }] });
       send({}, "tool_calls");
       end();
@@ -128,6 +137,7 @@ async function fakeModel() {
   const { port } = server.address() as net.AddressInfo;
   return {
     url: `http://127.0.0.1:${port}/v1`,
+    release: () => release(),
     close() {
       server.closeAllConnections();
       server.close();
@@ -193,6 +203,8 @@ test.describe("with a fake model", () => {
     const writing = log.getByRole("article", { name: "Hermes, writing", exact: true });
     await page.getByLabel("Message").fill("Say hi with echo.");
     await page.getByRole("button", { name: "Send" }).click();
+    // While only reasoning streams, the answer says the model is thinking.
+    await expect(writing).toContainText("Thinking…");
     // The answer streams in: its first part shows while the turn still runs.
     await expect(writing).toHaveText("Echo said:");
     await expect(page.getByRole("button", { name: "Stop" })).toBeVisible();
@@ -204,19 +216,37 @@ test.describe("with a fake model", () => {
     await log.getByText("Reasoning").click();
     await expect(log.getByText("Use echo.")).toBeVisible();
 
+    // The log follows a streaming answer longer than the screen, until the owner scrolls up to read.
+    const scrolledUp = () => log.evaluate((l) => l.scrollHeight - l.scrollTop - l.clientHeight);
+    await page.getByLabel("Message").fill("Write a long list.");
+    await page.keyboard.press("Enter");
+    await expect(writing).toContainText("line 80");
+    await expect.poll(scrolledUp).toBeLessThan(2);
+    await log.hover();
+    await page.mouse.wheel(0, -5000);
+    await expect.poll(() => log.evaluate((l) => l.scrollTop)).toBe(0);
+    model.release();
+    await expect(log.getByRole("article", { name: "Hermes", exact: true }).last()).toContainText("the end");
+    expect(await log.evaluate((l) => l.scrollTop)).toBe(0);
+
+    // Sending scrolls back down to follow the new turn.
     await page.getByLabel("Message").fill("hang on");
     await page.keyboard.press("Enter");
     await expect(writing).toHaveText("Thinking");
+    await expect.poll(scrolledUp).toBeLessThan(2);
+    // Stop keeps what streamed so far, above the Interrupted mark.
     await page.getByRole("button", { name: "Stop" }).click();
     await expect(log.getByText("Interrupted")).toBeVisible();
     await expect(writing).toBeHidden();
+    await expect(log.getByRole("article", { name: "Hermes", exact: true }).last()).toHaveText("Thinking");
     await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
 
-    // A fresh page replays the stored log.
+    // A fresh page replays the stored log, scrolled to the end.
     await page.reload();
     await expect(log.getByText("Interrupted")).toBeVisible();
     await expect(log.getByText("Echo said: hi")).toBeVisible();
-    await expect(log.getByText("Thinking")).toBeHidden(); // deltas are never stored
+    await expect(log.getByText("Thinking", { exact: true })).toBeHidden(); // deltas are never stored
+    await expect.poll(scrolledUp).toBeLessThan(2);
 
     // Another site can't drive the API with the owner's cookie.
     const forged = await page.request.post(`${stack.origin}/api/session.list`, {
