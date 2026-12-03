@@ -1,0 +1,174 @@
+# Deified Hermes — Hardened Modular Rootless Compose Stack (WP-04 / WP-16)
+#
+# Base (host-native Caddy or Tailscale):
+#   docker compose -f deploy/compose.yaml up -d --build
+#
+# Public HTTPS with containerized Caddy:
+#   docker compose -f deploy/compose.yaml --profile public up -d --build
+#
+# Optional sidecars:
+#   --profile searxng      (private self-hosted web search)
+#   --profile local-voice  (OpenAI-compatible CPU ASR + TTS sidecars)
+#
+# Security invariants:
+# - NEVER mount /var/run/docker.sock, host /, /etc/agent-broker, /run/agent-broker-lock,
+#   or /run/agent-broker-auth into the agent container.
+# - agent mounts ONLY its /data volume and restart-safe /run/agent-broker:/run/agent-broker:ro.
+# - caddy mounts /run/agent-broker-auth:/run/agent-broker-auth:ro so approve.<domain>
+#   talks ONLY to the host Go Broker and serves ZERO container bytes.
+
+name: deified-hermes
+
+networks:
+  deify_net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-deify
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
+
+volumes:
+  agent_data:
+  caddy_data:
+  caddy_config:
+
+services:
+  agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        INCLUDE_CHROMIUM: "1"
+    image: deified-hermes-agent:local
+    restart: unless-stopped
+    user: "${AGENT_UID:-10001}:${AGENT_GID:-10001}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: "2.0"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+      - /run/user:rw,nosuid,nodev,noexec,size=32m
+    networks:
+      - deify_net
+    # Loopback-only host binding for host-native Caddy or Tailscale Serve; never expose 0.0.0.0:8000.
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      DEIFY_DATA_ROOT: /data
+      DEIFY_STATIC_DIR: /opt/agent/frontend/dist
+      DEIFY_PLUGIN_SANDBOX_MODE: ${DEIFY_PLUGIN_SANDBOX_MODE:-container_subprocess}
+      DEIFY_AUTO_PLUGINS: ${DEIFY_AUTO_PLUGINS:-}
+      DEIFY_ALLOWED_ORIGINS: ${DEIFY_ALLOWED_ORIGINS:-https://agent.example.com}
+      DEIFY_BROKER_APPROVAL_ORIGIN: ${DEIFY_BROKER_APPROVAL_ORIGIN:-https://approve.example.com}
+      DEIFY_RP_ID: ${DEIFY_RP_ID:-agent.example.com}
+      DEIFY_ASR_BASE_URL: ${DEIFY_ASR_BASE_URL:-${ASR_API_BASE:-}}
+      DEIFY_ASR_MODEL: ${DEIFY_ASR_MODEL:-Systran/faster-whisper-small}
+      DEIFY_TTS_BASE_URL: ${DEIFY_TTS_BASE_URL:-${TTS_API_BASE:-}}
+      DEIFY_TTS_MODEL: ${DEIFY_TTS_MODEL:-kokoro}
+      AGENT_BROKER_SOCKET: /run/agent-broker/broker.sock
+    volumes:
+      - agent_data:/data
+      - /run/agent-broker:/run/agent-broker:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    profiles: ["public"]
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    group_add:
+      - "${CADDY_GID:-999}"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    networks:
+      - deify_net
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      AGENT_DOMAIN: ${AGENT_DOMAIN:-agent.example.com}
+      APPROVE_DOMAIN: ${APPROVE_DOMAIN:-approve.example.com}
+      AGENT_UPSTREAM: agent:8000
+      ACME_EMAIL: ${ACME_EMAIL:-ops@example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /run/agent-broker-auth:/run/agent-broker-auth:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      agent:
+        condition: service_healthy
+
+  searxng:
+    profiles: ["searxng"]
+    image: searxng/searxng:2025.4.1-c2ef79f
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=128m
+      - /etc/searxng:rw,nosuid,nodev,noexec,size=16m
+    networks:
+      - deify_net
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-replace-with-64-hex-random-chars}
+    labels:
+      - managed-by=deified-agent
+
+  asr:
+    profiles: ["local-voice"]
+    image: fedirz/faster-whisper-server:latest-cpu
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 2g
+    networks:
+      - deify_net
+    environment:
+      WHISPER__MODEL: Systran/faster-whisper-small
+    labels:
+      - managed-by=deified-agent
+
+  tts:
+    profiles: ["local-voice"]
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 2g
+    networks:
+      - deify_net
+    labels:
+      - managed-by=deified-agent

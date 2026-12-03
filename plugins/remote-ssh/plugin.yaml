@@ -1,0 +1,14 @@
+id: "deify.remote-ssh"
+version: "1.0.0"
+name: "Remote SSH Manager"
+tier: "isolated"
+entry: "plugin:apply"
+inject: []
+provides: ["service.remote_ssh"]
+permissions:
+  secrets: ["PLUGIN_SSH_TARGETS"]
+  network_egress: ["*"]
+  workspace_fs: "none"
+  external_control: "none"
+  ui_widget: "declarative"
+  routes: []

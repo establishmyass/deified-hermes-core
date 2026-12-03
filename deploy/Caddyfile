@@ -1,0 +1,74 @@
+# Deified Hermes — Strict Dual-Origin Caddy Configuration (TB-3 / TB-6)
+#
+# CRITICAL SECURITY BOUNDARY:
+# 1. {$AGENT_DOMAIN} serves the containerized React PWA + FastAPI API and
+#    explicitly returns 404 for /broker-auth/* so it can never be confused with
+#    the host broker approval surface.
+# 2. {$APPROVE_DOMAIN} serves EXCLUSIVELY the host Go Broker's approval socket
+#    (unix//run/agent-broker-auth/approve.sock) on /broker-auth/* and returns 404
+#    for everything else. ZERO container HTML, JS, or Service Worker bytes ever
+#    touch {$APPROVE_DOMAIN}.
+#
+# Works both inside Compose (`--profile public`, AGENT_UPSTREAM=agent:8000) and
+# natively on the VPS host (`AGENT_UPSTREAM=127.0.0.1:8000`).
+
+{
+	email {$ACME_EMAIL:ops@example.com}
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$AGENT_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), geolocation=(), payment=(), usb=()"
+		-Server
+	}
+
+	# Never proxy broker approval paths on the container PWA origin.
+	@forbidden_broker path /broker-auth /broker-auth/*
+	handle @forbidden_broker {
+		respond "Not Found" 404
+	}
+
+	handle {
+		reverse_proxy {$AGENT_UPSTREAM:agent:8000} {
+			header_up Host {http.request.host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}
+
+{$APPROVE_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cache-Control "no-store"
+		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+		-Server
+	}
+
+	# Host Go Broker approval listener ONLY — zero container upstreams allowed here.
+	@broker_auth path /broker-auth/*
+	handle @broker_auth {
+		reverse_proxy unix//run/agent-broker-auth/approve.sock {
+			header_up Host {http.request.host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Host approval</title>
+  <style>
+    body { max-width: 60rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+    pre, #details { white-space: pre-wrap; overflow-wrap: anywhere; }
+    input, button { font: inherit; }
+  </style>
+  <script src="/broker-auth/owner.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Review host action</h1>
+    <pre id="action"></pre>
+    <p id="details"></p>
+    <button id="passkey" hidden>Approve with passkey</button>
+    <label>Authenticator code <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" size="8"></label>
+    <button id="totp" disabled>Approve with code</button>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

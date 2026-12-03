@@ -1,0 +1,14 @@
+id: "deify.vps-ops"
+version: "1.0.0"
+name: "VPS & Host Operations Console"
+tier: "isolated"
+entry: "plugin:apply"
+inject: []
+provides: ["service.vps_ops"]
+permissions:
+  secrets: []
+  network_egress: ["none"]
+  workspace_fs: "none"
+  external_control: "tier0"
+  ui_widget: "declarative"
+  routes: []

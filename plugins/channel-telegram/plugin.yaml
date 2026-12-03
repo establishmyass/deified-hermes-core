@@ -1,0 +1,14 @@
+id: "deify.channel-telegram"
+version: "1.0.0"
+name: "Telegram Channel Adapter"
+tier: "isolated"
+entry: "plugin:apply"
+inject: []
+provides: ["channel.telegram"]
+permissions:
+  secrets: ["PLUGIN_TELEGRAM_BOT_TOKEN"]
+  network_egress: ["*"]
+  workspace_fs: "none"
+  external_control: "none"
+  ui_widget: "declarative"
+  routes: ["/api/plugins/deify.channel-telegram/webhook"]

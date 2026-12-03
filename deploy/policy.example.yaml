@@ -1,0 +1,16 @@
+{
+  "tier1_hmac_key_file": "/etc/agent-broker/tier1.key",
+  "allowed_peer_uids": [10001],
+  "allowed_peer_gids": [10001],
+  "tier0_allowed_members": [],
+  "tier1_allowed_units": [
+    "caddy.service"
+  ],
+  "tier1_container_label": "managed-by=deified-agent",
+  "tier1_preset_scripts": {},
+  "proxy_reload_command": [
+    "/usr/bin/systemctl",
+    "reload",
+    "caddy.service"
+  ]
+}

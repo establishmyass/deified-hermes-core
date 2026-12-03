@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+:root {
+  --dh-bg: #020617;
+  --dh-surface: #0f172a;
+  --dh-surface-2: #1e293b;
+  --dh-border: #1e293b;
+  --dh-ink: #f1f5f9;
+  --dh-muted: #94a3b8;
+  --dh-accent: #34d399;
+  --dh-accent-soft: rgba(16, 185, 129, 0.15);
+}
+
+.dh-shell {
+  background-color: var(--dh-bg);
+  color: var(--dh-ink);
+}
+
+.dh-header {
+  background-color: var(--dh-surface);
+  border-color: var(--dh-border);
+}
+
+.dh-brand {
+  color: var(--dh-accent);
+}
+
+.dh-pill-active {
+  background-color: var(--dh-accent-soft);
+  color: var(--dh-accent);
+}

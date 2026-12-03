@@ -1,0 +1,62 @@
+[Unit]
+Description=VPS Host Broker
+After=local-fs.target
+
+[Service]
+Type=exec
+# Provision the broker user and agent-container group on the host. Give broker
+# read/traverse ACLs for the root:root 0640 policy, HMAC key and parent, access to
+# the selected engine socket, and polkit authorization for the configured
+# systemd units/verbs. Preset executables must also be root-owned.
+# Set policy peer IDs to the UID and primary GID seen by the host kernel.
+User=broker
+Group=agent-container
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/local/sbin/agent-broker
+RuntimeDirectory=agent-broker agent-broker-lock agent-broker-auth
+RuntimeDirectoryMode=0700
+StateDirectory=agent-broker
+StateDirectoryMode=0700
+# Only /run/agent-broker is shared with the agent container; /run/agent-broker-auth
+# is owned by broker:caddy (0750) and shared solely with the Caddy proxy.
+ExecStartPre=+/usr/bin/chgrp caddy /run/agent-broker-auth
+ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker
+ExecStartPre=/usr/bin/chmod 0750 /run/agent-broker-auth
+# A running container pins this directory across broker stops and starts.
+RuntimeDirectoryPreserve=yes
+LogsDirectory=agent-broker
+LogsDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=12s
+NoNewPrivileges=yes
+# Grant CAP_NET_ADMIN for Tier 2 firewall.apply (/usr/sbin/nft netlink); keep all other caps dropped.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ReadWritePaths=/etc/systemd/system /var/log/agent-broker /var/lib/agent-broker /run/agent-broker /run/agent-broker-lock /run/agent-broker-auth
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+TasksMax=256
+Environment=GOMEMLIMIT=256MiB
+MemoryMax=512M
+LimitNOFILE=512
+
+[Install]
+WantedBy=multi-user.target

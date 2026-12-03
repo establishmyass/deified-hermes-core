@@ -1,0 +1,14 @@
+id: "deify.mcp-client"
+version: "1.0.0"
+name: "MCP Client Bridge"
+tier: "isolated"
+entry: "plugin:apply"
+inject: []
+provides: ["service.mcp_client"]
+permissions:
+  secrets: []
+  network_egress: ["*"]
+  workspace_fs: "none"
+  external_control: "none"
+  ui_widget: "declarative"
+  routes: []
