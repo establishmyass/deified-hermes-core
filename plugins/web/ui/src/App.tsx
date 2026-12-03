@@ -36,7 +36,9 @@ export function App() {
     );
   }
   if (status.authenticated) {
-    return <Workspace username={status.username ?? ""} totpEnabled={status.totpEnabled} onChange={refresh} />;
+    return (
+      <Workspace username={status.username ?? ""} totpEnabled={status.totpEnabled} onChange={refresh} />
+    );
   }
   return status.needsSetup ? (
     <Setup needsCode={status.needsSetupCode} onDone={refresh} />
@@ -71,7 +73,8 @@ function Setup({ needsCode, onDone }: { needsCode: boolean; onDone: () => void }
   const [confirm, setConfirm] = useState("");
   const form = useAction(async () => {
     if (password !== confirm) throw new Error("the passwords don't match");
-    await call("identity.setup", needsCode ? { setupCode: code, username, password } : { username, password });
+    // An empty setupCode, as when the field isn't shown, is ignored unless the core needs one.
+    await call("identity.setup", { setupCode: code, username, password });
     onDone();
   });
 
