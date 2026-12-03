@@ -4,7 +4,9 @@
 
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -216,14 +218,15 @@ fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
 
 fn read_file(root: &Path, a: &Value) -> Result<String, String> {
     let rel = arg(a, "path")?;
-    let path = resolve(root, rel)?;
-    let len = std::fs::metadata(&path)
-        .map_err(|e| format!("{rel}: {e}"))?
-        .len();
+    let mut f = open(rel, &resolve(root, rel)?, OpenOptions::new().read(true))?;
+    let len = f.metadata().map_err(|e| format!("{rel}: {e}"))?.len();
     if len > MAX_READ {
         return Err(format!("{rel} is {len} bytes; the limit is {MAX_READ}"));
     }
-    std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))
+    let mut text = String::new();
+    f.read_to_string(&mut text)
+        .map_err(|e| format!("{rel}: {e}"))?;
+    Ok(text)
 }
 
 fn write_file(root: &Path, a: &Value) -> Result<String, String> {
@@ -232,7 +235,13 @@ fn write_file(root: &Path, a: &Value) -> Result<String, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{rel}: {e}"))?;
     }
-    std::fs::write(&path, content).map_err(|e| format!("{rel}: {e}"))?;
+    open(
+        rel,
+        &path,
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )?
+    .write_all(content.as_bytes())
+    .map_err(|e| format!("{rel}: {e}"))?;
     Ok(format!("wrote {} bytes to {rel}", content.len()))
 }
 
@@ -245,8 +254,14 @@ fn edit_file(root: &Path, a: &Value) -> Result<String, String> {
     if old.is_empty() {
         return Err("old_string is empty".into());
     }
-    let path = resolve(root, rel)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+    let mut f = open(
+        rel,
+        &resolve(root, rel)?,
+        OpenOptions::new().read(true).write(true),
+    )?;
+    let mut text = String::new();
+    f.read_to_string(&mut text)
+        .map_err(|e| format!("{rel}: {e}"))?;
     let Some(at) = text.find(old) else {
         return Err(format!("old_string not found in {rel}"));
     };
@@ -258,8 +273,25 @@ fn edit_file(root: &Path, a: &Value) -> Result<String, String> {
         ));
     }
     let edited = format!("{}{new}{}", &text[..at], &text[at + old.len()..]);
-    std::fs::write(&path, edited).map_err(|e| format!("{rel}: {e}"))?;
+    f.set_len(0)
+        .and_then(|_| f.write_all_at(edited.as_bytes(), 0))
+        .map_err(|e| format!("{rel}: {e}"))?;
     Ok(format!("edited {rel}"))
+}
+
+/// Opens a regular file and refuses anything else. A FIFO would block the plugin, which serves
+/// one request at a time, so O_NONBLOCK keeps the open from waiting, and the type is checked on
+/// the opened file, so swapping the path afterwards changes nothing.
+fn open(rel: &str, path: &Path, opts: &mut OpenOptions) -> Result<File, String> {
+    let f = opts
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("{rel}: {e}"))?;
+    match f.metadata() {
+        Ok(m) if m.is_file() => Ok(f),
+        Ok(_) => Err(format!("{rel} is not a regular file")),
+        Err(e) => Err(format!("{rel}: {e}")),
+    }
 }
 
 fn search(root: &Path, a: &Value) -> Result<String, String> {

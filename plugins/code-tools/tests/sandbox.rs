@@ -165,6 +165,32 @@ async fn interrupting_a_turn_kills_its_running_command() {
     proc.shutdown().await;
 }
 
+#[tokio::test]
+async fn file_tools_refuse_a_fifo_instead_of_blocking() {
+    let ws = repo("fifo");
+    let (proc, tools) = start(&code_tools(), &ws).await;
+    let (out, failed) = run(&tools, "mkfifo ff").await;
+    assert!(!failed, "{out}");
+    for (tool, args) in [
+        ("read_file", json!({"path": "ff"})),
+        ("write_file", json!({"path": "ff", "content": "x"})),
+        (
+            "edit_file",
+            json!({"path": "ff", "old_string": "a", "new_string": "b"}),
+        ),
+    ] {
+        let args = args.to_string();
+        let (out, failed) = tokio::time::timeout(Duration::from_secs(5), tools.call(tool, &args))
+            .await
+            .unwrap_or_else(|_| panic!("{tool} blocked on a FIFO"));
+        assert!(failed, "{tool}: {out}");
+    }
+    // Requests are served one at a time, so a blocked file tool would hold this one too.
+    let (out, failed) = run(&tools, "echo alive").await;
+    assert!(!failed && out.starts_with("alive"), "{out}");
+    proc.shutdown().await;
+}
+
 #[test]
 fn refuses_to_start_without_a_sandbox() {
     let ws = repo("refuse");
