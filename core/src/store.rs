@@ -132,6 +132,16 @@ impl Store {
         })
     }
 
+    /// Highest stored seq in the session, 0 if none.
+    pub fn last_seq(&self, session_id: &str) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+            [session_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn events_after(&self, session_id: &str, after_seq: i64) -> Result<Vec<Event>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare(

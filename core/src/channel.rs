@@ -109,7 +109,8 @@ fn handle(
             let session = str_param(params, "sessionId")?;
             let text = params["input"]["text"]
                 .as_str()
-                .ok_or_else(|| RpcError::invalid_params("missing input.text"))?;
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| RpcError::invalid_params("input.text must be a non-empty string"))?;
             let turn = agent
                 .submit(OWNER, session, text.to_string())
                 .map_err(RpcError::failed)?;
@@ -123,10 +124,17 @@ fn handle(
         }
         "events.subscribe" => {
             let session = str_param(params, "sessionId")?;
-            let after = params["afterSeq"].as_i64().unwrap_or(0).max(0);
+            let after = match &params["afterSeq"] {
+                Value::Null => 0,
+                v => v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                    RpcError::invalid_params("afterSeq must be a non-negative integer")
+                })?,
+            };
             store
                 .check_session(OWNER, session)
                 .map_err(RpcError::failed)?;
+            // A seq past the end would otherwise hide live events until the log caught up.
+            let after = after.min(store.last_seq(session).map_err(RpcError::failed)?);
             replay(agent, peer, subs, session, Some(after)).map_err(RpcError::failed)?;
             Ok(json!({}))
         }

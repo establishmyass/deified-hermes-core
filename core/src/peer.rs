@@ -84,8 +84,18 @@ impl Peer {
         let reader_pending = pending.clone();
         let reply_out = out.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(reader);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                if !matches!(reader.read_until(b'\n', &mut raw).await, Ok(n) if n > 0) {
+                    break;
+                }
+                // Invalid UTF-8 becomes a parse error for that line, not a dropped connection.
+                let line = String::from_utf8_lossy(&raw);
+                if line.trim().is_empty() {
+                    continue;
+                }
                 let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
                     let _ = reply_out.send(Some(error_reply(
                         Value::Null,

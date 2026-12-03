@@ -281,11 +281,35 @@ async fn full_turn_with_tool() {
     let replayed = events_until(&mut rx, 5, false, turn_ended).await;
     assert_eq!(stored_types(&replayed), stored_types(&events));
     assert_eq!(replayed.len(), 5);
+
+    // A subscriber that claims to be ahead of the log still gets new live events.
+    let s2 = req(&ch, "session.create", json!({"workspaceId": "ws"}))
+        .await
+        .unwrap()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    req(
+        &ch,
+        "events.subscribe",
+        json!({"sessionId": s2, "afterSeq": 99999}),
+    )
+    .await
+    .unwrap();
+    req(
+        &ch,
+        "turn.submit",
+        json!({"sessionId": s2, "input": {"text": "again"}}),
+    )
+    .await
+    .unwrap();
+    let first = events_until(&mut rx, 5, false, |_| true).await;
+    assert_eq!(first[0]["type"], "turn.started");
 }
 
 #[tokio::test]
 async fn one_turn_at_a_time_and_interrupt() {
-    let (url, _) = fake_model(Script::Hang).await;
+    let (url, seen) = fake_model(Script::Hang).await;
     let (ch, mut rx) = start_core(&url, "fake").await;
     let sid = new_session(&ch).await;
 
@@ -318,7 +342,8 @@ async fn one_turn_at_a_time_and_interrupt() {
             .is_err()
     );
 
-    // The session is free again.
+    // The session is free again, and the model sees the stopped request as answered,
+    // so it won't resume it.
     req(
         &ch,
         "turn.submit",
@@ -326,6 +351,32 @@ async fn one_turn_at_a_time_and_interrupt() {
     )
     .await
     .unwrap();
+    events_until(&mut rx, 5, false, |e| e["type"] == "message.delta").await;
+    let second = seen.lock().unwrap()[1].clone();
+    let roles: Vec<_> = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+
+    // Bad input is rejected at the boundary.
+    for params in [
+        json!({"sessionId": sid, "input": {"text": "  "}}),
+        json!({"sessionId": sid}),
+    ] {
+        assert!(req(&ch, "turn.submit", params).await.is_err());
+    }
+    assert!(
+        req(
+            &ch,
+            "events.subscribe",
+            json!({"sessionId": sid, "afterSeq": "x"})
+        )
+        .await
+        .is_err()
+    );
     assert!(
         req(
             &ch,
