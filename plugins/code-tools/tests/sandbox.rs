@@ -320,7 +320,7 @@ async fn turn(ws: &Path, base_url: &str, model: &str, prompt: &str, live: bool) 
     let p = code_tools();
     let (proc, tools) = start(&p, cfg.workspace.as_deref().unwrap()).await;
     let store = Store::open_in_memory().unwrap();
-    let identity = Arc::new(Identity::new(&store).unwrap());
+    let identity = Arc::new(Identity::new(&store, true).unwrap());
     let token = identity.issue_login(&store, "owner").unwrap().token;
     let agent = Agent::new(store, Router::new(&cfg).unwrap(), tools);
     let ((core_side, core_in), (ch, mut rx)) = pipe();

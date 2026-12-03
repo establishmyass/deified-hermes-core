@@ -1,7 +1,7 @@
 //! Serves the hermes/0 channel methods (docs/PROTOCOL.md) to one connected channel plugin.
 
 use crate::agent::{Agent, WORKSPACE};
-use crate::identity::{CodeRequired, Denied, Identity, Login};
+use crate::identity::{CodeRequired, CodeUsed, Denied, Identity, Login};
 use crate::peer::{Incoming, Peer, RpcError};
 use crate::store::{Event, Store};
 use anyhow::Result;
@@ -78,13 +78,15 @@ fn str_param<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
         .ok_or_else(|| RpcError::invalid_params(format!("missing string param {name:?}")))
 }
 
-/// Identity checks fail as "unauthenticated", or "code required" when 2FA needs a code;
-/// anything else is a plain failure.
+/// Identity checks fail as "unauthenticated", "code required" when 2FA needs a code, or "code
+/// used" when the code's time step already let someone in; anything else is a plain failure.
 fn fail(e: anyhow::Error) -> RpcError {
     if e.is::<Denied>() {
         RpcError::unauthenticated(e)
     } else if e.is::<CodeRequired>() {
         RpcError::code_required(e)
+    } else if e.is::<CodeUsed>() {
+        RpcError::code_used(e)
     } else {
         RpcError::failed(e)
     }
@@ -100,16 +102,24 @@ fn handle_public(
     let token = params["token"].as_str().unwrap_or_default();
     let login = |l: Login| Some(json!({"token": l.token, "expiresAt": l.expires_at}));
     Ok(match method {
-        "identity.status" => Some(json!({
-            "needsSetup": identity.setup_code().is_some(),
-            "totpEnabled": identity.totp_enabled(store).map_err(fail)?,
-            "authenticated": identity.user(store, token).is_ok(),
-        })),
+        "identity.status" => {
+            let owner = store.owner().map_err(fail)?;
+            let authenticated = identity.user(store, token).is_ok();
+            Some(json!({
+                "needsSetup": owner.is_none(),
+                "needsSetupCode": owner.is_none() && identity.setup_code().is_some(),
+                "totpEnabled": owner.as_ref().is_some_and(|o| o.totp_secret.is_some()),
+                "authenticated": authenticated,
+                // Only to the owner: it is half of what signing in takes.
+                "username": owner.filter(|_| authenticated).map(|o| o.username),
+            }))
+        }
         "identity.setup" => login(
             identity
                 .setup(
                     store,
-                    str_param(params, "setupCode")?,
+                    params["setupCode"].as_str(),
+                    str_param(params, "username")?,
                     str_param(params, "password")?,
                 )
                 .map_err(fail)?,
@@ -118,7 +128,12 @@ fn handle_public(
             let code = params["totp"].as_str().filter(|c| !c.is_empty());
             login(
                 identity
-                    .login(store, str_param(params, "password")?, code)
+                    .login(
+                        store,
+                        str_param(params, "username")?,
+                        str_param(params, "password")?,
+                        code,
+                    )
                     .map_err(fail)?,
             )
         }
@@ -141,9 +156,8 @@ fn handle(
     if let Some(reply) = handle_public(identity, store, method, params)? {
         return Ok(reply);
     }
-    let (user, expires_at) = &identity
-        .user(store, params["token"].as_str().unwrap_or_default())
-        .map_err(fail)?;
+    let token = params["token"].as_str().unwrap_or_default();
+    let (user, expires_at) = &identity.user(store, token).map_err(fail)?;
     match method {
         "identity.totp.begin" => {
             let (secret, uri) = identity.totp_begin(store).map_err(fail)?;
@@ -152,6 +166,7 @@ fn handle(
         "identity.totp.enable" => identity
             .totp_enable(
                 store,
+                token,
                 str_param(params, "password")?,
                 str_param(params, "code")?,
             )
@@ -165,6 +180,7 @@ fn handle(
             )
             .map(|()| json!({}))
             .map_err(fail),
+        "identity.logout.all" => identity.logout_all(store).map(|()| json!({})).map_err(fail),
         "session.create" => {
             let ws = str_param(params, "workspaceId")?;
             if ws != WORKSPACE {

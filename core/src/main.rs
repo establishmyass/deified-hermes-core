@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use hermes_core::agent::Agent;
 use hermes_core::channel;
 use hermes_core::config::Config;
-use hermes_core::identity::Identity;
+use hermes_core::identity::{self, Identity};
 use hermes_core::manifest::{self, Kind};
 use hermes_core::model::Router;
 use hermes_core::peer::RpcError;
@@ -52,23 +52,19 @@ async fn run() -> Result<()> {
         .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     restrict(&cfg.data_dir)?;
     let store = Store::open(&cfg.data_dir.join("hermes.db"))?;
-    let identity = Arc::new(Identity::new(&store)?);
-    if let Some(code) = identity.setup_code() {
-        eprintln!(
-            "hermesd: no owner password yet; set one at {} with setup code {code}",
-            cfg.identity.origin
-        );
-    }
     let router = Router::new(&cfg)?;
 
     let mut tools = Tools::default();
     let mut channels = Vec::new();
+    // Whether some channel takes connections from other machines; see Identity::new.
+    let mut exposed = false;
     let mut running = Vec::new();
     for p in &manifest::discover(&dir)? {
         let id = &p.manifest.id;
         let (proc, mut incoming) =
             PluginProcess::spawn(p, cfg.workspace.as_deref()).with_context(|| id.clone())?;
-        proc.initialize(p, &cfg.identity.origin)
+        let reply = proc
+            .initialize(p, &cfg.identity.origin)
             .await
             .with_context(|| id.clone())?;
         match p.manifest.kind {
@@ -89,6 +85,8 @@ async fn run() -> Result<()> {
                 });
             }
             Kind::Channel => {
+                // A channel that doesn't say where it listens counts as reachable from anywhere.
+                exposed |= !reply["listen"].as_str().is_some_and(identity::is_loopback);
                 eprintln!("hermesd: {id} ready, channel");
                 channels.push((proc.peer.clone(), incoming));
             }
@@ -97,6 +95,18 @@ async fn run() -> Result<()> {
         running.push(proc);
     }
 
+    let identity = Arc::new(Identity::new(&store, exposed)?);
+    match identity.setup_code() {
+        Some(code) => eprintln!(
+            "hermesd: no account yet; open {} to create it with setup code {code}",
+            cfg.identity.origin
+        ),
+        None if store.owner()?.is_none() => eprintln!(
+            "hermesd: no account yet; open {} to create your account",
+            cfg.identity.origin
+        ),
+        None => {}
+    }
     let agent = Agent::new(store, router, tools);
     for (peer, incoming) in channels {
         tokio::spawn(channel::serve(
