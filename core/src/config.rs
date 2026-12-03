@@ -48,10 +48,15 @@ impl Config {
                 path.display()
             )
         })?;
-        Self::parse(&src).with_context(|| format!("invalid {}", path.display()))
+        Self::parse_at(&src, Some(path)).with_context(|| format!("invalid {}", path.display()))
     }
 
     pub fn parse(src: &str) -> Result<Self> {
+        Self::parse_at(src, None)
+    }
+
+    /// `config` is the file `src` was read from, kept out of the workspace like data_dir.
+    fn parse_at(src: &str, config: Option<&Path>) -> Result<Self> {
         let mut c: Config = toml::from_str(src)?;
         if let Some(ws) = &mut c.workspace {
             *ws = std::fs::canonicalize(&*ws)
@@ -61,13 +66,21 @@ impl Config {
                 "workspace {} is not a git repository",
                 ws.display()
             );
-            let data =
-                std::fs::canonicalize(&c.data_dir).or_else(|_| std::path::absolute(&c.data_dir))?;
-            ensure!(
-                !data.starts_with(&*ws),
-                "data_dir {} is inside the workspace, where plugins could read and rewrite the history",
-                data.display()
-            );
+            // Plugins can rewrite anything in the workspace, so hermesd's own files stay out of it.
+            let exe = std::env::current_exe().context("finding hermesd's own path")?;
+            for (what, own) in [
+                ("data_dir", Some(c.data_dir.as_path())),
+                ("hermesd", Some(exe.as_path())),
+                ("the config file", config),
+            ] {
+                let Some(own) = own else { continue };
+                let own = std::fs::canonicalize(own).or_else(|_| std::path::absolute(own))?;
+                ensure!(
+                    !own.starts_with(&*ws),
+                    "{what} {} is inside the workspace, where plugins could read and rewrite it",
+                    own.display()
+                );
+            }
         }
         let mut ids = std::collections::HashSet::new();
         for p in &c.providers {
@@ -149,6 +162,30 @@ default = ["local:inkblot-2-mini"]
             dir.join("data")
         );
         assert!(Config::parse(&inside).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hermesd_own_files_stay_outside_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("hermes-config-own-{}", std::process::id()));
+        let ws = dir.join("repo");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let data = dir.join("data");
+        let src = format!("workspace = {ws:?}\ndata_dir = {data:?}\n{OK}");
+        for (config, ok) in [
+            (dir.join("hermes.toml"), true),
+            (ws.join("hermes.toml"), false),
+        ] {
+            std::fs::write(&config, &src).unwrap();
+            assert_eq!(Config::load(&config).is_ok(), ok, "{}", config.display());
+        }
+        // The checkout this test was built in holds the running binary, as hermesd's would.
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let err = Config::parse(&format!(
+            "workspace = {checkout:?}\ndata_dir = {data:?}\n{OK}"
+        ))
+        .expect_err("accepted the checkout that holds the running binary");
+        assert!(err.to_string().contains("hermesd"), "{err:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

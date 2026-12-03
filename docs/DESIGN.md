@@ -118,8 +118,9 @@ The core starts every plugin under bubblewrap (`bwrap`), built from its manifest
   writable `/tmp` in memory; with a network grant, `/etc` files for DNS and TLS roots; each
   `fs` grant at its own path, `r` or `rw`; and last, the plugin's directory and command
   binary, read-only. Nothing else from the host: no home directories (only empty
-  directories leading to a mount), no `/run`, no other `/etc`. hermesd refuses a `data_dir`
-  inside the workspace, so no plugin sees the history.
+  directories leading to a mount), no `/run`, no other `/etc`. hermesd refuses a workspace
+  that holds its `data_dir`, its config file or its own binary, so no plugin sees the
+  history or rewrites what hermesd runs next.
 - **Environment**: `PATH` and the plugin's declared secrets only.
 - **Fail closed**: if bubblewrap is missing or can't create the sandbox (for example, when
   unprivileged user namespaces are disabled), the core refuses to start the plugin and
@@ -134,12 +135,17 @@ Not enforced in V1:
 - **Landlock and seccomp.** Neither is used yet, so the plugin can make any system call an
   unprivileged process can. A kernel bug can break out of the sandbox.
 - **Resource limits.** No CPU, memory, process count or `/tmp` size limits.
+- **Nested git repositories.** Only the workspace's own `.git` is read-only. A repository
+  the agent creates inside the workspace (`git init sub`) can carry config, such as
+  `core.fsmonitor`, that runs on the host when the owner runs git in it, or when an editor
+  that scans nested repositories does.
 
 The code-tools plugin gets the workspace read-write and its `.git` read-only, because hooks
 or config written there would run outside the sandbox the next time the owner uses git.
 Don't make the hermes checkout the workspace: the agent could rewrite programs the owner
-later runs outside the sandbox. Commands it runs see only what is under `/usr` and friends: a toolchain installed elsewhere
-(say `~/.cargo`) needs an `fs` grant.
+later runs outside the sandbox. hermesd refuses it only when the checkout holds the running
+hermesd or the config file. Commands the plugin runs see only what is under `/usr` and
+friends: a toolchain installed elsewhere (say `~/.cargo`) needs an `fs` grant.
 
 ## 5. V1 vertical: code development
 

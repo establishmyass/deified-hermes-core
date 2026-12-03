@@ -77,20 +77,23 @@ pub fn command(p: &Plugin, workspace: Option<&Path>) -> Result<tokio::process::C
     args.extend(["--remount-ro", "/", "--chdir"].map(OsString::from));
     args.push(p.dir.clone().into());
 
-    let probe = std::process::Command::new("bwrap")
+    // Found once: the probe must vet the same bwrap that then runs the plugin.
+    let bwrap = on_path("bwrap")
+        .context("bwrap (bubblewrap), which sandboxes plugins, is not on PATH; is it installed?")?;
+    let probe = std::process::Command::new(&bwrap)
         .args(&args)
         .args(["--", "true"])
         .env_clear()
         .stdin(Stdio::null())
         .output()
-        .context("running bwrap (bubblewrap), which sandboxes plugins; is it installed?")?;
+        .with_context(|| format!("running {}", bwrap.display()))?;
     ensure!(
         probe.status.success(),
         "bubblewrap could not create the sandbox, so the plugin was not started: {}",
         String::from_utf8_lossy(&probe.stderr).trim()
     );
 
-    let mut cmd = tokio::process::Command::new("bwrap");
+    let mut cmd = tokio::process::Command::new(bwrap);
     cmd.args(args).arg("--").arg(program);
     for a in &p.manifest.command[1..] {
         cmd.arg(expand(a, workspace)?);
@@ -123,15 +126,18 @@ fn expand(s: &str, workspace: Option<&Path>) -> Result<PathBuf> {
 fn program(p: &Plugin) -> Result<PathBuf> {
     let c = &p.manifest.command[0];
     let found = if c.contains('/') {
-        Some(p.dir.join(c))
+        p.dir.join(c).canonicalize().ok()
     } else {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join(c))
-                .find(|f| f.is_file())
-        })
+        on_path(c)
     };
-    found
-        .and_then(|f| f.canonicalize().ok())
-        .ok_or_else(|| anyhow!("command {c:?} not found"))
+    found.ok_or_else(|| anyhow!("command {c:?} not found"))
+}
+
+/// `name` from hermesd's PATH, as a real path.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let found = std::env::split_paths(&paths)
+        .map(|d| d.join(name))
+        .find(|f| f.is_file())?;
+    found.canonicalize().ok()
 }
