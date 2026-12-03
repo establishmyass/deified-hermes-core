@@ -22,3 +22,8 @@ base_url = "http://127.0.0.1:8080/v1"
 # capability -> models to try, in order
 [models]
 default = ["local:inkblot-2-mini"]
+
+# Passkey login. Open the UI at exactly this origin. Browsers refuse passkeys on IP addresses.
+# [identity]
+# rp_id = "localhost"
+# origin = "http://localhost:7878"

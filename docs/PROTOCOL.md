@@ -45,16 +45,43 @@ JSON-RPC `error`, and the core treats the plugin as failed.
 
 ## Channel methods (channel → core)
 
-Implemented in M1 (except `identity.*`). Everything is scoped to the authenticated actor.
+Every method except `identity.*` takes a `token` param: a login token from
+`identity.login.finish` or `identity.register.finish`. The call acts as the token's user
+and sees only that user's sessions. A missing, unknown or expired token fails with
+error code `-32001`.
 
 | Method | Params | Result |
 |---|---|---|
-| `session.create` | `{workspaceId}`: V1 has one workspace, `"default"`; other ids are rejected | `{sessionId}` |
-| `session.list` | `{workspaceId}` | `{sessions:[…]}` |
-| `turn.submit` | `{sessionId, input:{text}}` | `{turnId}` |
-| `turn.interrupt` | `{turnId}` | `{}` |
-| `events.subscribe` | `{sessionId, afterSeq}` | stored events after `afterSeq`, then live ones, as `event` notifications; `{}` |
-| `identity.*` | passkey begin/finish, with opaque WebAuthn JSON | defined in M3 |
+| `session.create` | `{token, workspaceId}`: V1 has one workspace, `"default"`; other ids are rejected | `{sessionId}` |
+| `session.list` | `{token, workspaceId}` | `{sessions:[{sessionId, createdAt}]}` |
+| `turn.submit` | `{token, sessionId, input:{text}}` | `{turnId}` |
+| `turn.interrupt` | `{token, turnId}` | `{}` |
+| `events.subscribe` | `{token, sessionId, afterSeq}` | stored events after `afterSeq`, then live ones, as `event` notifications; `{}` |
+
+### Identity methods
+
+The core owns identity. Passkeys are checked with WebAuthn against the relying party in
+`hermes.toml` (`[identity] rp_id` and `origin`). The channel passes the browser's WebAuthn
+JSON through unchanged. `options` is `{publicKey}`, and `publicKey` is ready for
+`PublicKeyCredential.parseCreationOptionsFromJSON` or `parseRequestOptionsFromJSON`.
+`credential` is the result of `PublicKeyCredential.toJSON()`.
+
+| Method | Params | Result |
+|---|---|---|
+| `identity.status` | `{token?}` | `{registered, authenticated}` |
+| `identity.register.begin` | `{setupCode}` | `{ceremonyId, options}` |
+| `identity.register.finish` | `{ceremonyId, credential}` | `{token, expiresAt}` |
+| `identity.login.begin` | `{}` | `{ceremonyId, options}` |
+| `identity.login.finish` | `{ceremonyId, credential}` | `{token, expiresAt}` |
+| `identity.logout` | `{token}` | `{}` |
+
+- While no passkey exists, hermesd prints a one-time setup code to stderr at startup.
+  `identity.register.begin` needs that code. A successful registration retires the code,
+  so V1 registers exactly one passkey.
+- A ceremony is finished at most once and expires after 5 minutes.
+- A login token is 256 random bits. The core stores only its SHA-256 hash. It expires
+  after 7 days or at `identity.logout`. `expiresAt` is in Unix milliseconds.
+- A rejected setup code or passkey fails with `-32001`, the same code as a bad token.
 
 ### `event` notification (core → channel)
 
@@ -85,8 +112,6 @@ cancelled as above: code-tools kills a running `run_command` and its process gro
 about 10 ms. What already happened stays done: a file already written, or output a command
 already produced. A process the command moved out of its group (`setsid`) lives on, inside
 the sandbox, until the plugin stops. A third-party MCP server may ignore the cancel.
-
-V1 has a single user, so every call acts as the owner. `identity.*` arrives in M3.
 
 ## Hook methods (core → hook)
 
