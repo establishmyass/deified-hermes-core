@@ -13,8 +13,9 @@ so there is no socket and no token.
 
 ## Lifecycle (all kinds)
 
-1. The core spawns the plugin's `command` from its directory, with a cleared
-   environment: only `PATH` and the secrets the plugin declared.
+1. The core spawns the plugin's `command` in its sandbox (see [Manifest](#manifest-plugintoml)),
+   from the plugin's directory, with a cleared environment: only `PATH` and the declared
+   secrets that are set in hermesd's environment.
 2. The core sends `initialize` and the plugin replies.
 3. The core sends the `initialized` notification. For MCP this is
    `notifications/initialized`.
@@ -44,7 +45,7 @@ Implemented in M1 (except `identity.*`). Everything is scoped to the authenticat
 
 | Method | Params | Result |
 |---|---|---|
-| `session.create` | `{workspaceId}` | `{sessionId}` |
+| `session.create` | `{workspaceId}`: V1 has one workspace, `"default"`; other ids are rejected | `{sessionId}` |
 | `session.list` | `{workspaceId}` | `{sessions:[…]}` |
 | `turn.submit` | `{sessionId, input:{text}}` | `{turnId}` |
 | `turn.interrupt` | `{turnId}` | `{}` |
@@ -96,10 +97,11 @@ Planned after V1.
 id = "hermes.web"            # lowercase, digits, '.', '-'; 2–64 chars; unique
 version = "0.1.0"
 kind = "channel"             # tool | channel | hook
-command = ["./hermes-web"]   # a path containing '/' resolves from the plugin dir; otherwise from PATH
+command = ["./hermes-web"]   # a path containing '/' resolves from the plugin dir; otherwise from PATH.
+                             # Arguments may use $WORKSPACE, like fs paths.
 
 [capabilities]               # everything is denied unless listed here
-fs = [{ path = "$WORKSPACE", access = "rw" }]   # absolute, or under $WORKSPACE; access r | rw
+fs = [{ path = "$WORKSPACE", access = "rw" }]   # absolute, or under $WORKSPACE; access r | rw; must exist
 network = ["listen:127.0.0.1:7878"]             # listen:<host>:<port> | connect:<host>[:<port>]
 exec = false                                    # may spawn subprocesses
 secrets = []                                    # UPPER_SNAKE_CASE names, injected as env vars
@@ -108,5 +110,18 @@ secrets = []                                    # UPPER_SNAKE_CASE names, inject
 listen = "127.0.0.1:7878"
 ```
 
-Unknown keys are rejected. Capabilities are parsed and validated now; the sandbox
-enforces them from M2.
+Unknown keys are rejected. `$WORKSPACE` is hermes.toml's `workspace`; a plugin that uses it
+won't start without one.
+
+The core runs each plugin under bubblewrap and enforces the capabilities like this
+(details in [DESIGN.md](DESIGN.md#isolation-linux-v1)):
+
+| Capability | Enforced as |
+|---|---|
+| `fs` | Each path is mounted at the same place, read-only (`r`) or writable (`rw`). Grants apply in order, so a later one overrides an earlier one beneath it. Nothing else of the host's files is visible except read-only system directories (`/usr`, `/lib`…). |
+| `network` | Any entry gives the plugin the host's network. With none, it has its own network namespace with only a loopback. Hosts and ports are **not** filtered. |
+| `exec` | **Not enforced**: any plugin can start processes inside its sandbox. Needs seccomp; after V1. |
+| `secrets` | Passed as environment variables if set in hermesd's environment; nothing else is. |
+
+The plugin's own directory and its command binary are always read-only, even inside an `rw`
+grant. If bubblewrap is missing or can't create the sandbox, the plugin does not start.
