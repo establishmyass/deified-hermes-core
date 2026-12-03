@@ -61,6 +61,13 @@ impl Config {
                 "workspace {} is not a git repository",
                 ws.display()
             );
+            let data =
+                std::fs::canonicalize(&c.data_dir).or_else(|_| std::path::absolute(&c.data_dir))?;
+            ensure!(
+                !data.starts_with(&*ws),
+                "data_dir {} is inside the workspace, where plugins could read and rewrite the history",
+                data.display()
+            );
         }
         let mut ids = std::collections::HashSet::new();
         for p in &c.providers {
@@ -137,6 +144,11 @@ default = ["local:inkblot-2-mini"]
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         let ws = with(&dir.join(".git/..")).unwrap().workspace.unwrap();
         assert_eq!(ws, dir.canonicalize().unwrap());
+        let inside = format!(
+            "workspace = {dir:?}\ndata_dir = {:?}\n{OK}",
+            dir.join("data")
+        );
+        assert!(Config::parse(&inside).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

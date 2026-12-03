@@ -117,7 +117,9 @@ The core starts every plugin under bubblewrap (`bwrap`), built from its manifest
   the dynamic linker's config, read-only; a fresh `/proc`, a minimal `/dev`, and a private
   writable `/tmp` in memory; with a network grant, `/etc` files for DNS and TLS roots; each
   `fs` grant at its own path, `r` or `rw`; and last, the plugin's directory and command
-  binary, read-only. No `/home`, no `/run`, no hermesd data dir, no other `/etc`.
+  binary, read-only. Nothing else from the host: no home directories (only empty
+  directories leading to a mount), no `/run`, no other `/etc`. hermesd refuses a `data_dir`
+  inside the workspace, so no plugin sees the history.
 - **Environment**: `PATH` and the plugin's declared secrets only.
 - **Fail closed**: if bubblewrap is missing or can't create the sandbox (for example, when
   unprivileged user namespaces are disabled), the core refuses to start the plugin and
@@ -135,7 +137,8 @@ Not enforced in V1:
 
 The code-tools plugin gets the workspace read-write and its `.git` read-only, because hooks
 or config written there would run outside the sandbox the next time the owner uses git.
-Commands it runs see only what is under `/usr` and friends: a toolchain installed elsewhere
+Don't make the hermes checkout the workspace: the agent could rewrite programs the owner
+later runs outside the sandbox. Commands it runs see only what is under `/usr` and friends: a toolchain installed elsewhere
 (say `~/.cargo`) needs an `fs` grant.
 
 ## 5. V1 vertical: code development
