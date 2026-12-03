@@ -2,9 +2,9 @@
 // results, and interrupts a turn, in Chromium against a real hermesd, hermes-web and MCP tool.
 // The model is a fake OpenAI-compatible server, or a real one with HERMES_LIVE_URL set.
 import { type BrowserContext, type Page, expect, test } from "@playwright/test";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -23,16 +23,20 @@ async function freePort() {
   return port;
 }
 
-/** Starts hermesd with the web channel and the echo tool, in a fresh data dir. */
+/** Starts hermesd with the web channel and the echo tool, in a fresh data dir and workspace. */
 async function startStack(modelUrl: string, model: string): Promise<Stack> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "hermes-e2e-"));
   const port = await freePort();
   const origin = `http://localhost:${port}`;
   await mkdir(`${dir}/plugins/web`, { recursive: true });
   await mkdir(`${dir}/plugins/echo`);
+  execFileSync("git", ["init", "-q", `${dir}/workspace`]);
+  // Plugins run sandboxed: each sees its own dir, its program, and what its manifest grants.
+  await copyFile(`${import.meta.dirname}/echo-tool.mjs`, `${dir}/plugins/echo/echo-tool.mjs`);
   await writeFile(
     `${dir}/hermes.toml`,
     `data_dir = "${dir}/data"
+workspace = "${dir}/workspace"
 [[providers]]
 id = "m"
 kind = "openai"
@@ -51,6 +55,7 @@ kind = "channel"
 command = ["${web}/hermes-web"]
 [capabilities]
 network = ["listen:127.0.0.1:${port}"]
+fs = [{ path = "${web}/ui/dist", access = "r" }]
 [config]
 listen = "127.0.0.1:${port}"
 ui_dir = "${web}/ui/dist"
@@ -61,7 +66,7 @@ ui_dir = "${web}/ui/dist"
     `id = "test.echo"
 version = "0.1.0"
 kind = "tool"
-command = ["node", "${import.meta.dirname}/echo-tool.mjs"]
+command = ["node", "echo-tool.mjs"]
 `,
   );
 
