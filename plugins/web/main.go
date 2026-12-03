@@ -1,4 +1,5 @@
-// Command hermes-web is the web channel plugin: it speaks hermes/0 on stdio and serves the UI over HTTP.
+// Command hermes-web is the web channel plugin. It speaks hermes/0 with the core over stdio,
+// serves the UI, and relays the browser's API calls and event streams to the core.
 package main
 
 import (
@@ -7,19 +8,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 )
 
 const protocol = "hermes/0"
 
-type request struct {
+// message is any JSON-RPC message: a request or notification (Method set), or a response.
+type message struct {
 	ID     json.RawMessage `json:"id,omitempty"`
-	Method string          `json:"method"`
+	Method string          `json:"method,omitempty"`
 	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *rpcError       `json:"error,omitempty"`
 }
 
 type rpcError struct {
@@ -27,39 +33,22 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcError) Error() string { return e.Message }
+
 type plugin struct {
-	ln  net.Listener
-	srv *http.Server
+	core *core
+	hub  hub
+	ln   net.Listener
+	srv  *http.Server
 }
 
 func main() {
 	log.SetPrefix("hermes-web: ")
 	log.SetFlags(0)
-	p := &plugin{}
-	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	out := json.NewEncoder(os.Stdout) // Encode appends the newline the protocol needs
-	for in.Scan() {
-		var req request
-		if err := json.Unmarshal(in.Bytes(), &req); err != nil {
-			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": rpcError{-32700, "parse error"}})
-			continue
-		}
-		result, rerr := p.handle(req)
-		if req.ID == nil {
-			continue // notification
-		}
-		reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
-		if rerr != nil {
-			reply["error"] = rerr
-		} else {
-			reply["result"] = result
-		}
-		if err := out.Encode(reply); err != nil {
-			break
-		}
-	}
+	p := &plugin{core: newCore(os.Stdout)}
+	p.serveCore(os.Stdin)
 	// stdin closed: the core is stopping us.
+	p.hub.closeAll()
 	if p.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -67,8 +56,40 @@ func main() {
 	}
 }
 
-func (p *plugin) handle(req request) (any, *rpcError) {
-	switch req.Method {
+// serveCore handles the core's messages until it closes the stream.
+func (p *plugin) serveCore(r io.Reader) {
+	in := bufio.NewScanner(r)
+	in.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	for in.Scan() {
+		var m message
+		if err := json.Unmarshal(in.Bytes(), &m); err != nil {
+			_ = p.core.send(map[string]any{"jsonrpc": "2.0", "id": nil, "error": rpcError{-32700, "parse error"}})
+			continue
+		}
+		if m.Method == "" {
+			p.core.resolve(m)
+			continue
+		}
+		result, rerr := p.handle(m)
+		if m.ID == nil {
+			continue // notification
+		}
+		reply := map[string]any{"jsonrpc": "2.0", "id": m.ID}
+		if rerr != nil {
+			reply["error"] = rerr
+		} else {
+			reply["result"] = result
+		}
+		if err := p.core.send(reply); err != nil {
+			break
+		}
+	}
+	p.core.close()
+}
+
+// handle answers the core's requests and notifications.
+func (p *plugin) handle(m message) (any, *rpcError) {
+	switch m.Method {
 	case "initialize":
 		var params struct {
 			ProtocolVersion string `json:"protocolVersion"`
@@ -77,7 +98,7 @@ func (p *plugin) handle(req request) (any, *rpcError) {
 				UIDir  string `json:"ui_dir"`
 			} `json:"config"`
 		}
-		if err := json.Unmarshal(req.Params, &params); err != nil {
+		if err := json.Unmarshal(m.Params, &params); err != nil {
 			return nil, &rpcError{-32602, "invalid params: " + err.Error()}
 		}
 		if params.ProtocolVersion != protocol {
@@ -92,7 +113,7 @@ func (p *plugin) handle(req request) (any, *rpcError) {
 			return nil, &rpcError{-32000, err.Error()}
 		}
 		p.ln = ln
-		p.srv = &http.Server{Handler: handler(params.Config.UIDir), ReadHeaderTimeout: 10 * time.Second}
+		p.srv = &http.Server{Handler: p.handler(params.Config.UIDir), ReadHeaderTimeout: 10 * time.Second}
 		return map[string]any{
 			"protocolVersion": protocol,
 			"kind":            "channel",
@@ -108,16 +129,92 @@ func (p *plugin) handle(req request) (any, *rpcError) {
 			}()
 		}
 		return nil, nil
+	case "event":
+		p.hub.publish(m.Params)
+		return nil, nil
 	}
 	return nil, &rpcError{-32601, "method not found"}
 }
 
-func handler(uiDir string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	})
-	mux.Handle("GET /", http.FileServer(http.Dir(uiDir)))
-	return mux
+var errCoreGone = errors.New("the core is not running")
+
+// core is our side of the JSON-RPC connection to hermesd. Calls run concurrently; replies are matched by id.
+type core struct {
+	wmu sync.Mutex // guards w
+	w   io.Writer
+
+	mu      sync.Mutex
+	pending map[int64]chan message // nil once the core is gone
+	next    int64
+}
+
+func newCore(w io.Writer) *core {
+	return &core{w: w, pending: map[int64]chan message{}}
+}
+
+func (c *core) send(v any) error {
+	line, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_, err = c.w.Write(append(line, '\n'))
+	return err
+}
+
+func (c *core) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	c.mu.Lock()
+	if c.pending == nil {
+		c.mu.Unlock()
+		return nil, errCoreGone
+	}
+	c.next++
+	id, reply := c.next, make(chan message, 1)
+	c.pending[id] = reply
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
+	if err := c.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+		return nil, err
+	}
+	select {
+	case m, ok := <-reply:
+		if !ok {
+			return nil, errCoreGone
+		}
+		if m.Error != nil {
+			return nil, m.Error
+		}
+		return m.Result, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *core) resolve(m message) {
+	var id int64
+	if json.Unmarshal(m.ID, &id) != nil {
+		return
+	}
+	c.mu.Lock()
+	reply := c.pending[id]
+	delete(c.pending, id)
+	c.mu.Unlock()
+	if reply != nil {
+		reply <- m
+	}
+}
+
+// close fails every waiting call and any later one.
+func (c *core) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, reply := range c.pending {
+		close(reply)
+	}
+	c.pending = nil
 }

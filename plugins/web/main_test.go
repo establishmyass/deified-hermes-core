@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-func initReq(version, listen string) request {
+func initReq(version, listen string) message {
 	params, _ := json.Marshal(map[string]any{"protocolVersion": version, "config": map[string]string{"listen": listen}})
-	return request{ID: json.RawMessage("1"), Method: "initialize", Params: params}
+	return message{ID: json.RawMessage("1"), Method: "initialize", Params: params}
 }
 
 func TestInitialize(t *testing.T) {
@@ -31,14 +31,14 @@ func TestInitialize(t *testing.T) {
 	if _, err := (&plugin{}).handle(initReq(protocol, p.ln.Addr().String())); err == nil {
 		t.Fatal("bound a taken port")
 	}
-	if _, err := p.handle(request{ID: json.RawMessage("2"), Method: "nope"}); err == nil || err.Code != -32601 {
+	if _, err := p.handle(message{ID: json.RawMessage("2"), Method: "nope"}); err == nil || err.Code != -32601 {
 		t.Fatal("unknown method not rejected")
 	}
 }
 
 func TestHealth(t *testing.T) {
 	rec := httptest.NewRecorder()
-	handler(t.TempDir()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	(&plugin{}).handler(t.TempDir()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
 	if rec.Code != 200 || rec.Body.String() != `{"ok":true}` {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
