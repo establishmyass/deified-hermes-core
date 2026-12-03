@@ -1,33 +1,38 @@
 import qrcode from "qrcode-generator";
 import { useState } from "react";
-import { call, useAction } from "./api";
+import { CODE_USED, call, useAction } from "./api";
 
-/** The owner's name, unseen; it lets password managers file the password under it. */
-export function OwnerName() {
-  return <input type="text" name="username" autoComplete="username" value="owner" readOnly hidden />;
-}
-
+/** A 6-digit code field. `error`, when set, shows under it and describes it. */
 export function CodeField(props: {
   id: string;
   value: string;
   onChange: (code: string) => void;
   autoFocus?: boolean;
+  error?: string;
 }) {
+  const errorId = `${props.id}-error`;
   return (
     <>
       <label htmlFor={props.id}>Authenticator code</label>
       <input
         id={props.id}
         value={props.value}
-        onChange={(e) => props.onChange(e.target.value)}
+        // Apps show the code as "123 456", so a pasted one often has a space.
+        onChange={(e) => props.onChange(e.target.value.replace(/\s/g, ""))}
         autoComplete="one-time-code"
         inputMode="numeric"
         pattern="[0-9]{6}"
         title="6 digits"
-        maxLength={6}
         required
         autoFocus={props.autoFocus}
+        aria-invalid={props.error ? true : undefined}
+        aria-describedby={props.error ? errorId : undefined}
       />
+      {props.error && (
+        <p id={errorId} role="alert" className="hint">
+          {props.error}
+        </p>
+      )}
     </>
   );
 }
@@ -57,8 +62,10 @@ function QrCode({ text }: { text: string }) {
   );
 }
 
-/** Two-factor authentication: turning it on with an authenticator app, and off again. */
-export function Account({ totpEnabled, onChange }: { totpEnabled: boolean; onChange: () => void }) {
+/** Who is signed in; two-factor authentication, turned on with an authenticator app and off
+ * again; and signing out everywhere. */
+export function Account(props: { username: string; totpEnabled: boolean; onChange: () => void }) {
+  const { totpEnabled, onChange } = props;
   const [pending, setPending] = useState<{ secret: string; uri: string } | null>(null);
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -72,9 +79,15 @@ export function Account({ totpEnabled, onChange }: { totpEnabled: boolean; onCha
     setPending(null);
     setPassword("");
     setCode("");
-    setDone(totpEnabled ? "2FA is off." : "2FA is on.");
+    setDone(totpEnabled ? "2FA is off." : "2FA is on. Every other browser was signed out.");
     onChange();
   });
+  const everywhere = useAction(async () => {
+    await call("identity.logout.all");
+    onChange();
+  });
+  const codeError = confirm.code === CODE_USED ? confirm.error : "";
+  const error = begin.error || (codeError ? "" : confirm.error);
 
   const confirmForm = (
     <form className="signin" onSubmit={confirm.run}>
@@ -87,7 +100,7 @@ export function Account({ totpEnabled, onChange }: { totpEnabled: boolean; onCha
         autoComplete="current-password"
         required
       />
-      <CodeField id="account-code" value={code} onChange={setCode} />
+      <CodeField id="account-code" value={code} onChange={setCode} error={codeError} />
       <button type="submit" disabled={confirm.busy}>
         {totpEnabled ? "Turn off 2FA" : "Turn on 2FA"}
       </button>
@@ -96,10 +109,13 @@ export function Account({ totpEnabled, onChange }: { totpEnabled: boolean; onCha
 
   return (
     <main className="account">
+      <p>
+        Signed in as <strong>{props.username}</strong>.
+      </p>
       <h2>Two-factor authentication</h2>
       {totpEnabled ? (
         <>
-          <p>On. Signing in needs your password and a code from your authenticator app.</p>
+          <p>On. Signing in needs your username, password and a code from your authenticator app.</p>
           <p>To turn it off, confirm with your password and a current code.</p>
           {confirmForm}
         </>
@@ -116,14 +132,20 @@ export function Account({ totpEnabled, onChange }: { totpEnabled: boolean; onCha
         </>
       ) : (
         <>
-          <p>Off. Signing in needs only your password.</p>
+          <p>Off. Signing in needs only your username and password.</p>
           <button type="button" onClick={begin.run} disabled={begin.busy}>
             Set up 2FA
           </button>
         </>
       )}
       <p role="status">{done}</p>
-      {(begin.error || confirm.error) && <p role="alert">{begin.error || confirm.error}</p>}
+      {error && <p role="alert">{error}</p>}
+      <h2>Logins</h2>
+      <p>Signing out everywhere ends every login, this one too. Use it if someone else may have signed in.</p>
+      <button type="button" onClick={everywhere.run} disabled={everywhere.busy}>
+        Sign out everywhere
+      </button>
+      {everywhere.error && <p role="alert">{everywhere.error}</p>}
     </main>
   );
 }

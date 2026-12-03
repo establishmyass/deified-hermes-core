@@ -1,4 +1,4 @@
-// M3 acceptance: the owner sets a password, signs in, turns on 2FA, chats with streamed answers
+// M3 acceptance: the owner creates an account, signs in, turns on 2FA, chats with streamed answers
 // and tool results, and interrupts a turn, in Chromium against a real hermesd, hermes-web and MCP
 // tool. The model is a fake OpenAI-compatible server, or a real one with HERMES_LIVE_URL set.
 import { type Page, expect, test } from "@playwright/test";
@@ -14,7 +14,7 @@ import path from "node:path";
 const repo = path.resolve(import.meta.dirname, "../../../..");
 const web = path.join(repo, "plugins/web");
 
-type Stack = { origin: string; setupCode: string; log: () => string; stop: () => Promise<void> };
+type Stack = { origin: string; log: () => string; stop: () => Promise<void> };
 
 async function freePort() {
   const srv = net.createServer().listen(0, "127.0.0.1");
@@ -77,17 +77,15 @@ command = ["node", "echo-tool.mjs"]
     { stdio: ["ignore", "inherit", "pipe"] },
   );
   let log = "";
-  const setupCode = await new Promise<string>((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     hermesd.stderr!.on("data", (chunk) => {
       log += chunk;
-      const code = /setup code (\S+)/.exec(log);
-      if (code && log.includes("plugin(s) running")) resolve(code[1]);
+      if (log.includes("plugin(s) running")) resolve();
     });
     hermesd.on("exit", (status) => reject(new Error(`hermesd exited (${status}):\n${log}`)));
   });
   return {
     origin,
-    setupCode,
     log: () => log,
     async stop() {
       hermesd.kill("SIGINT");
@@ -146,6 +144,7 @@ async function fakeModel() {
   };
 }
 
+const USERNAME = "Ada";
 const PASSWORD = "correct horse battery";
 
 /** The RFC 6238 code (HMAC-SHA-1, 6 digits) of 30-second time step `step`, for a base32 secret. */
@@ -160,16 +159,18 @@ function totp(secret: string, step: number) {
   return String((h.readUInt32BE(h[19] & 0xf) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
-async function setUp(page: Page, setupCode: string) {
-  await page.getByLabel("Setup code").fill(setupCode);
+/** Creates the account. The stacks listen on loopback only, so it needs no setup code. */
+async function setUp(page: Page) {
+  await page.getByLabel("Username").fill(USERNAME);
   await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
   await page.getByLabel("Confirm password").fill(PASSWORD);
-  await page.getByRole("button", { name: "Set password" }).click();
+  await page.getByRole("button", { name: "Create account" }).click();
 }
 
-async function signIn(page: Page, password: string, code?: string) {
+async function signIn(page: Page, username: string, password: string, code?: string) {
   // Wait for the sign-in form: the account panel, which it replaces, has a Password field too.
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  await page.getByLabel("Username").fill(username);
   await page.getByLabel("Password").fill(password);
   if (code) await page.getByLabel("Authenticator code").fill(code);
   await page.getByRole("button", { name: "Sign in" }).click();
@@ -190,31 +191,55 @@ test.describe("with a fake model", () => {
     if (info.status !== info.expectedStatus) console.log(stack.log());
   });
 
-  test("the owner sets a password, turns on 2FA, chats with a tool, and interrupts", async ({
+  test("the owner creates an account, turns on 2FA, chats with a tool, and interrupts", async ({
     page,
     context,
     browser,
   }) => {
+    // hermes-web listens on loopback only, so creating the account needs no setup code.
+    expect(stack.log()).toContain(`no account yet; open ${stack.origin} to create your account`);
+    expect(stack.log()).not.toContain("setup code");
     await page.goto(stack.origin);
-    await setUp(page, "0000-0000-0000-0000");
-    await expect(page.getByRole("alert")).toHaveText("wrong setup code");
-    await setUp(page, stack.setupCode);
+    await expect(page.getByRole("button", { name: "Create account" })).toBeVisible();
+    await expect(page.getByLabel("Setup code")).toBeHidden();
+    await setUp(page);
     await expect(page.getByRole("button", { name: "New session" })).toBeVisible();
     expect(await context.cookies()).toEqual([
       expect.objectContaining({ name: "hermes_token", httpOnly: true, sameSite: "Strict" }),
     ]);
 
+    // A wrong username and a wrong password get the same answer; the username ignores case.
     await page.getByRole("button", { name: "Log out" }).click();
     await expect(page.getByLabel("Authenticator code")).toBeHidden();
-    await signIn(page, "wrong password");
-    await expect(page.getByRole("alert")).toHaveText("wrong password");
-    await signIn(page, PASSWORD);
+    await signIn(page, "mallory", PASSWORD);
+    await expect(page.getByRole("alert")).toHaveText("wrong username or password");
+    await signIn(page, USERNAME, "wrong password");
+    await expect(page.getByRole("alert")).toHaveText("wrong username or password");
+    await signIn(page, USERNAME.toLowerCase(), PASSWORD);
     await expect(page.getByRole("button", { name: "New session" })).toBeVisible();
 
-    // A second browser opens the sign-in page while 2FA is still off.
+    // A second browser signs in and keeps its Account panel open.
     const other = await browser.newPage();
     await other.goto(stack.origin);
-    await expect(other.getByLabel("Password")).toBeVisible();
+    await signIn(other, USERNAME, PASSWORD);
+    await other.getByRole("button", { name: "Account" }).click();
+    await expect(other.getByText(`Signed in as ${USERNAME}.`)).toBeVisible();
+
+    // Signing out everywhere ends both logins. The second browser's next click finds its login
+    // gone and returns it to the sign-in screen.
+    await page.getByRole("button", { name: "Account" }).click();
+    await page.getByRole("button", { name: "Sign out everywhere" }).click();
+    await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+    await other.getByRole("button", { name: "Set up 2FA" }).click();
+    await expect(other.getByRole("button", { name: "Sign in" })).toBeVisible();
+    await signIn(page, USERNAME, PASSWORD);
+    await signIn(other, USERNAME, PASSWORD);
+    await expect(other.getByRole("button", { name: "New session" })).toBeVisible();
+
+    // A third browser opens the sign-in page while 2FA is still off.
+    const stale = await browser.newPage();
+    await stale.goto(stack.origin);
+    await expect(stale.getByLabel("Password")).toBeVisible();
 
     // Turn on 2FA with a code computed from the key the page shows, as an authenticator app would.
     await page.getByRole("button", { name: "Account" }).click();
@@ -225,20 +250,31 @@ test.describe("with a fake model", () => {
     await page.getByLabel("Password").fill(PASSWORD);
     await page.getByLabel("Authenticator code").fill(totp(secret, step));
     await page.getByRole("button", { name: "Turn on 2FA" }).click();
-    await expect(page.getByRole("status")).toHaveText("2FA is on.");
+    await expect(page.getByRole("status")).toHaveText("2FA is on. Every other browser was signed out.");
     await expect(page.getByRole("button", { name: "Turn off 2FA" })).toBeVisible();
 
-    // The second browser didn't know: the core asks it for a code.
-    await signIn(other, PASSWORD);
-    await expect(other.getByRole("alert")).toHaveText("enter the 6-digit code from your authenticator app");
-    await expect(other.getByLabel("Authenticator code")).toBeFocused();
+    // That signed out the second browser and kept this one.
+    await other.reload();
+    await expect(other.getByRole("button", { name: "Sign in" })).toBeVisible();
     await other.close();
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
 
-    // Signing in now takes the password and a code, and each code works once.
+    // The third browser didn't know: the core asks it for a code.
+    await signIn(stale, USERNAME, PASSWORD);
+    await expect(stale.getByRole("alert")).toHaveText("enter the 6-digit code from your authenticator app");
+    await expect(stale.getByLabel("Authenticator code")).toBeFocused();
+    await stale.close();
+
+    // Signing in now takes a code too, and each code works once: the code that turned 2FA on
+    // says so at the code field. A code pasted as the app shows it, with a space, works.
     await page.getByRole("button", { name: "Log out" }).click();
-    await signIn(page, PASSWORD, totp(secret, step));
-    await expect(page.getByRole("alert")).toHaveText("wrong password or code");
-    await signIn(page, PASSWORD, totp(secret, step + 1));
+    await signIn(page, USERNAME, PASSWORD, totp(secret, step));
+    await expect(page.getByLabel("Authenticator code")).toHaveAccessibleDescription(
+      "that code was just used; wait for the next one",
+    );
+    const next = totp(secret, step + 1);
+    await signIn(page, USERNAME, PASSWORD, `${next.slice(0, 3)} ${next.slice(3)}`);
     await page.getByRole("button", { name: "New session" }).click();
 
     const log = page.getByRole("log", { name: "Conversation" });
@@ -297,6 +333,18 @@ test.describe("with a fake model", () => {
     });
     expect(forged.status()).toBe(403);
 
+    // After too many failed sign-ins (the two wrong ones above count while under a minute old),
+    // the error counts down the seconds to wait.
+    await page.getByRole("button", { name: "Log out" }).click();
+    const alert = page.getByRole("alert");
+    await expect(async () => {
+      await signIn(page, USERNAME, "wrong password", "000000");
+      await expect(alert).toHaveText(/^too many failed attempts; try again in \d+ s$/, { timeout: 1000 });
+    }).toPass();
+    const wait = async () => Number(/(\d+) s/.exec((await alert.textContent()) ?? "")?.[1]);
+    const first = await wait();
+    await expect.poll(wait).toBeLessThan(first);
+
     // Opened at the listen address, the UI points to the origin, the one address it serves.
     await page.goto(stack.origin.replace("localhost", "127.0.0.1"));
     await expect(page.getByRole("link", { name: stack.origin })).toBeVisible();
@@ -317,7 +365,7 @@ test.describe("with a live model", () => {
   test("one turn", async ({ page }, info) => {
     test.setTimeout(330_000);
     await page.goto(stack.origin);
-    await setUp(page, stack.setupCode);
+    await setUp(page);
     await page.getByRole("button", { name: "New session" }).click();
     await page
       .getByLabel("Message")
