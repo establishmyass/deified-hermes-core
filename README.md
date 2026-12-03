@@ -34,21 +34,29 @@ cp hermes.example.toml hermes.toml   # set your model server and workspace (a gi
 ./target/debug/hermesd plugins
 ```
 
-Then set up the owner:
+Then create your account:
 
-1. Open http://localhost:7878. The web channel answers only at the `origin` in
-   `hermes.toml`, so use `localhost`, not `127.0.0.1`.
-2. Enter the setup code that hermesd printed on its first start, and choose a password of
-   at least 12 characters.
+1. Open http://localhost:7878, as hermesd prints on its first start. The web channel
+   answers only at the `origin` in `hermes.toml`, so use `localhost`, not `127.0.0.1`.
+2. Choose a username and a password of at least 12 characters.
 3. Optional: to also ask for a code from an authenticator app at each sign-in, open
-   **Account**, choose **Set up 2FA**, and scan the QR code.
+   **Account**, choose **Set up 2FA**, and scan the QR code. Turning it on signs out every
+   other browser.
 
 Press Ctrl-C to stop hermesd.
 
+The web channel listens on `127.0.0.1` by default, so only this machine can reach the
+page, and until you create the account anyone on this machine can. If its `listen` address
+in `plugins/web/plugin.toml` lets other machines in (such as `0.0.0.0`), hermesd instead
+prints a one-time setup code at startup, and creating the account asks for it.
+
+**Account**, then **Sign out everywhere**, ends every login, this browser's too. Use it if
+someone else may have signed in.
+
 If you lose the password or the authenticator, stop hermesd, run
 `sqlite3 .hermes/hermes.db 'DELETE FROM owner'` (the database is in your `data_dir`), and
-start hermesd again. It signs out every browser and prints a new setup code. Your sessions
-stay.
+start hermesd again. It signs out every browser and lets you create the account again.
+Your sessions stay.
 
 The web channel serves plain HTTP on `127.0.0.1`. Before you open it from another machine,
 put it behind HTTPS, because the password would otherwise cross the network unencrypted.

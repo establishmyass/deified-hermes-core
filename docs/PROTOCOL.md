@@ -40,8 +40,12 @@ other host with 421 and a link to the origin. The reply must echo the protocol v
 and the plugin's kind:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"hermes/0","kind":"channel","info":{"name":"hermes-web","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"hermes/0","kind":"channel","info":{"name":"hermes-web","version":"0.1.0"},"listen":"127.0.0.1:7878"}}
 ```
+
+A channel also reports `listen`, the `host:port` it accepts connections on. The core decides
+from it whether creating the account needs a setup code (see [Identity methods](#identity-methods)).
+A channel that reports no `listen` counts as reachable from other machines.
 
 If the plugin can't start, for example because its port is taken, it replies with a
 JSON-RPC `error`, and the core treats the plugin as failed.
@@ -63,39 +67,52 @@ A missing, unknown or expired token fails with error code `-32001`.
 
 ### Identity methods
 
-The core owns identity. The owner signs in with a password and, once they turn it on, a
-6-digit code from an authenticator app (TOTP, RFC 6238).
+The core owns identity. The owner signs in with a username and password and, once they turn
+it on, a 6-digit code from an authenticator app (TOTP, RFC 6238).
 
 | Method | Params | Result |
 |---|---|---|
-| `identity.status` | `{token?}` | `{needsSetup, totpEnabled, authenticated}` |
-| `identity.setup` | `{setupCode, password}` | `{token, expiresAt}` |
-| `identity.login` | `{password, totp?}` | `{token, expiresAt}` |
+| `identity.status` | `{token?}` | `{needsSetup, needsSetupCode, totpEnabled, authenticated, username}` |
+| `identity.setup` | `{username, password, setupCode?}` | `{token, expiresAt}` |
+| `identity.login` | `{username, password, totp?}` | `{token, expiresAt}` |
 | `identity.logout` | `{token}` | `{}` |
+| `identity.logout.all` | `{token}` | `{}` |
 | `identity.totp.begin` | `{token}` | `{secret, uri}` |
 | `identity.totp.enable` | `{token, password, code}` | `{}` |
 | `identity.totp.disable` | `{token, password, code}` | `{}` |
 
-- While the owner has no password, hermesd prints a one-time setup code to stderr at
-  startup. `identity.setup` needs that code and a password of at least 12 characters.
-  It retires the code and logs the owner in. The core stores the password as an argon2id hash.
+- `identity.setup` creates the account: a username of 1 to 64 characters (trimmed) and a
+  password of at least 12. It logs the owner in. The core stores the password as an
+  argon2id hash. Once the account exists, `identity.setup` fails with `-32000`.
+- Creating the account needs a `setupCode` only when some channel's `listen` (from its
+  `initialize` reply) is not a loopback address: 127.0.0.0/8, `::1` or `localhost`. Then
+  hermesd prints a one-time setup code to stderr at startup. Otherwise anyone on this
+  machine can create the account, and hermesd prints where to open the UI instead.
+  `needsSetupCode` says which applies.
+- `identity.login` matches the username ignoring case. A wrong username and a wrong
+  password get the same message, after the same password hashing.
 - With 2FA on, `identity.login` needs `totp`, the code the app shows. Without it the call
-  fails with `-32002` before the password is checked. The channel then asks for the code.
+  fails with `-32002` before anything is checked. The channel then asks for the code.
 - `identity.totp.begin` returns a new base32 `secret` and its
   `otpauth://totp/Deified%20Hermes:owner?secret=…&issuer=Deified%20Hermes` URI for a QR
   code. Nothing changes until `identity.totp.enable` confirms that secret with the password
   and a code from it. `identity.totp.disable` takes the password and a current code. A
   stolen token alone can't change 2FA.
+- `identity.totp.enable` ends every login except the caller's, so one taken before 2FA was
+  on can't outlive it. `identity.logout.all` ends every login, the caller's included.
 - Codes use HMAC-SHA-1, 6 digits and 30-second steps. The core accepts the code of the
   current step and of the steps on either side. Each code works once: after a code is
-  accepted, codes of its step and of earlier steps fail.
-- A wrong setup code, password or 2FA code fails with `-32001`, the same code as a bad
-  token. With 2FA on, a wrong password and a wrong code get the same message.
-- After 5 such failures within a minute, every check fails with `-32001` and a message
-  that says how many seconds to wait. The limit is held in memory and counts failures from
-  all clients together.
+  accepted, codes of its step and of earlier steps fail with `-32003` and "that code was
+  just used; wait for the next one", whatever the username and password.
+- A wrong setup code, username, password or 2FA code fails with `-32001`, the same code as
+  a bad token, and one message for the whole set: a wrong code doesn't confirm the password.
+- After 5 such failures within a minute, every check fails with `-32001` and the message
+  `too many failed attempts; wait N s`, where N is the seconds until the next check runs.
+  A `-32003` code, and `identity.setup` once the account exists, are not failures. The
+  limit is held in memory and counts failures from all clients together.
 - A login token is 256 random bits. The core stores only its SHA-256 hash. It expires
-  after 7 days or at `identity.logout`. `expiresAt` is in Unix milliseconds.
+  after 7 days, at `identity.logout` or `identity.logout.all`, or when 2FA is turned on from
+  another login. `expiresAt` is in Unix milliseconds.
 
 ### `event` notification (core → channel)
 
@@ -107,7 +124,8 @@ The core owns identity. The owner signs in with a password and, once they turn i
 the last `seq` it saw. The stored events come in the `events.subscribe` reply. Live events
 can arrive before that reply, so hold them until the reply's events are out, and skip any
 `seq` already seen. `expiresAt` is when the token's login ends; a channel ends the stream
-then, and at `identity.logout`. Delta events are streamed live but never stored, so they
+then, and when a call it relays ends the login: `identity.logout`, `identity.logout.all`, or
+`identity.totp.enable` from another login. Delta events are streamed live but never stored, so they
 have `"seq": null` and are not replayed; the `message.completed` that follows carries the
 full text.
 

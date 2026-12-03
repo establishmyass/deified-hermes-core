@@ -79,16 +79,19 @@ Third-party MCP servers in any language can be mounted as tool plugins.
 
 ### Core components
 
-- **Identity**: V1 has one owner, who signs in with a password. Setting the first password
-  needs a one-time setup code that hermesd prints at startup. From the UI's account panel
-  the owner can turn on two-factor codes from an authenticator app (TOTP). Turning 2FA on
-  or off asks for the password again. After five failed checks within a minute, the next
-  check waits until the oldest failure is a minute old. Channels pass a login token on
-  every call; the core stores only its hash. Passkeys were dropped because Linux browsers
-  have no built-in authenticator; they may return as an option. To reset a lost password
-  or authenticator, stop hermesd, run `sqlite3 <data_dir>/hermes.db 'DELETE FROM owner'`
-  and start it again. It signs out every browser and prints a new setup code. Sessions
-  stay, because the owner's user id never changes.
+- **Identity**: V1 has one owner, who signs in with a username and password. On first run
+  the owner creates the account in the UI. When the web channel listens only on loopback,
+  that needs nothing more; when other machines can reach it, it also needs a one-time setup
+  code that hermesd prints at startup. From the UI's account panel the owner can turn on
+  two-factor codes from an authenticator app (TOTP), which signs out every other browser,
+  and can sign out everywhere. Turning 2FA on or off asks for the password again. After
+  five failed checks within a minute, the next check waits until the oldest failure is a
+  minute old. Channels pass a login token on every call; the core stores only its hash.
+  Passkeys were dropped because Linux browsers have no built-in authenticator; they may
+  return as an option. To reset a lost password or authenticator, stop hermesd, run
+  `sqlite3 <data_dir>/hermes.db 'DELETE FROM owner'` and start it again. It signs out every
+  browser and lets the owner create the account again. Sessions stay, because the owner's
+  user id (`owner`) never changes; the username is only for signing in.
 - **Policy**: each plugin's manifest declares its capabilities: filesystem paths,
   network egress, secrets, exec, approval-required actions. The core denies anything
   undeclared. Approval-required actions are declared now but enforced after V1.
@@ -171,7 +174,7 @@ friends: a toolchain installed elsewhere (say `~/.cargo`) needs an `fs` grant.
 | M0 | Protocol + manifest spec, repo skeleton | Spec reviewed; core, channel and plugin build in CI |
 | M1 | Core: event log, agent loop, router with one provider | A test channel runs a full turn with a fake tool |
 | M2 | Plugin supervisor + sandboxed code-tools plugin | The agent edits a file and runs tests in a sandboxed repo |
-| M3 | Go web channel + UI, password login with optional 2FA | Owner codes through the browser end to end |
+| M3 | Go web channel + UI, username and password login with optional 2FA | Owner codes through the browser end to end |
 
 V1 = M0–M3. After V1: approval prompts, spending limits and usage view, then a week
 of real daily use.
@@ -183,8 +186,9 @@ of real daily use.
 - V1 uses MCP tools only; skills come later.
 - The browser talks to the web channel over JSON POST and Server-Sent Events, not a
   WebSocket. Events flow one way, and `EventSource` reconnects by itself and resumes
-  after the last `seq` it received. A stream ends when its login does (logout or expiry),
-  and the reconnect then finds the browser signed out.
-- The core owns identity: the password, 2FA, logins, and the user behind each call. A
-  channel relays the password and codes and holds the token. The web channel keeps the
+  after the last `seq` it received. A stream ends when its login does (logout, signing out
+  everywhere, 2FA turned on from another login, or expiry), and the reconnect then finds
+  the browser signed out.
+- The core owns identity: the account, 2FA, logins, and the user behind each call. A
+  channel relays the username, password and codes and holds the token. The web channel keeps the
   token in an HttpOnly, SameSite=Strict cookie.
