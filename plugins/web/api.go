@@ -23,6 +23,7 @@ var relayed = map[string]bool{
 	"identity.setup":        true,
 	"identity.login":        true,
 	"identity.logout":       true,
+	"identity.logout.all":   true,
 	"identity.totp.begin":   true,
 	"identity.totp.enable":  true,
 	"identity.totp.disable": true,
@@ -112,6 +113,13 @@ func (p *plugin) relay(w http.ResponseWriter, r *http.Request) {
 		setToken(w, "", time.Time{})
 		t := token(r)
 		p.hub.end(func(s *stream) bool { return s.token == t })
+	case "identity.logout.all":
+		setToken(w, "", time.Time{})
+		p.hub.end(func(*stream) bool { return true })
+	case "identity.totp.enable":
+		// The core ended every other login, so their streams end too.
+		t := token(r)
+		p.hub.end(func(s *stream) bool { return s.token != t })
 	}
 	writeJSON(w, http.StatusOK, res)
 }

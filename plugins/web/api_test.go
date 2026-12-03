@@ -273,3 +273,32 @@ func TestStreamEndsWithItsLogin(t *testing.T) {
 		t.Fatal("the stream outlived its login")
 	}
 }
+
+func TestSignOutEverywhereEndsEveryStream(t *testing.T) {
+	p, _, srv := startPlugin(t)
+
+	mine, other := openStream(t, p, srv, "T1"), openStream(t, p, srv, "T2")
+	res := post(t, p, srv, "/api/identity.logout.all", `{}`, map[string]string{"Cookie": tokenCookie + "=T1"})
+	if res.StatusCode != 200 || len(res.Cookies()) != 1 || res.Cookies()[0].MaxAge >= 0 {
+		t.Fatalf("logout.all: %d, cookies %v", res.StatusCode, res.Cookies())
+	}
+	if !ends(mine, time.Second) || !ends(other, time.Second) {
+		t.Fatal("a stream outlived signing out everywhere")
+	}
+}
+
+func TestTurningOn2FAEndsOtherLoginsStreams(t *testing.T) {
+	p, _, srv := startPlugin(t)
+
+	mine, other := openStream(t, p, srv, "T1"), openStream(t, p, srv, "T2")
+	res := post(t, p, srv, "/api/identity.totp.enable", `{"password":"pw","code":"123456"}`, map[string]string{"Cookie": tokenCookie + "=T1"})
+	if res.StatusCode != 200 {
+		t.Fatalf("totp.enable: %d", res.StatusCode)
+	}
+	if !ends(other, time.Second) {
+		t.Fatal("another login's stream outlived turning on 2FA")
+	}
+	if ends(mine, 100*time.Millisecond) {
+		t.Fatal("the login that turned on 2FA lost its stream")
+	}
+}
