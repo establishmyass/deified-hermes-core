@@ -42,10 +42,17 @@ impl RpcError {
             message: format!("{e:#}"),
         }
     }
-    /// No valid login token, or a rejected setup code or passkey.
+    /// No valid login token, or a rejected setup code, password or 2FA code.
     pub fn unauthenticated(e: impl std::fmt::Display) -> Self {
         Self {
             code: -32001,
+            message: format!("{e:#}"),
+        }
+    }
+    /// 2FA is on and the login gave no code.
+    pub fn code_required(e: impl std::fmt::Display) -> Self {
+        Self {
+            code: -32002,
             message: format!("{e:#}"),
         }
     }

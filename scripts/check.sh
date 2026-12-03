@@ -24,7 +24,7 @@ git init -q "$ws/repo"
 sed "s|^workspace = .*|workspace = \"$ws/repo\"|" hermes.example.toml > "$ws/hermes.toml"
 ./target/debug/hermesd --check --config "$ws/hermes.toml" plugins
 
-step "browser: passkey sign-in, streamed turn with a tool, interrupt (Playwright)"
+step "browser: password and 2FA sign-in, streamed turn with a tool, interrupt (Playwright)"
 (cd plugins/web/ui && npx playwright install chromium-headless-shell && npx playwright test)
 
 printf '\nall checks passed\n'

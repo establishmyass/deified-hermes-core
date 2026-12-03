@@ -19,16 +19,17 @@ const tokenCookie = "hermes_token"
 // relayed are the core methods the browser may call as POST /api/<method>.
 // events.subscribe is reached through GET /api/events instead.
 var relayed = map[string]bool{
-	"identity.status":          true,
-	"identity.register.begin":  true,
-	"identity.register.finish": true,
-	"identity.login.begin":     true,
-	"identity.login.finish":    true,
-	"identity.logout":          true,
-	"session.create":           true,
-	"session.list":             true,
-	"turn.submit":              true,
-	"turn.interrupt":           true,
+	"identity.status":       true,
+	"identity.setup":        true,
+	"identity.login":        true,
+	"identity.logout":       true,
+	"identity.totp.begin":   true,
+	"identity.totp.enable":  true,
+	"identity.totp.disable": true,
+	"session.create":        true,
+	"session.list":          true,
+	"turn.submit":           true,
+	"turn.interrupt":        true,
 }
 
 func (p *plugin) handler(uiDir string) http.Handler {
@@ -50,7 +51,7 @@ func (p *plugin) handler(uiDir string) http.Handler {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusMisdirectedRequest)
 			o := html.EscapeString(p.origin.String())
-			_, _ = fmt.Fprintf(w, `<!doctype html><title>Deified Hermes</title><p>Deified Hermes answers only at <a href="%s">%s</a>, where your passkey works. Open that address.</p>`, o, o)
+			_, _ = fmt.Fprintf(w, `<!doctype html><title>Deified Hermes</title><p>Deified Hermes answers only at <a href="%s">%s</a>. Open that address.</p>`, o, o)
 			return
 		}
 		csrf.ServeHTTP(w, r)
@@ -96,7 +97,7 @@ func (p *plugin) relay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch method {
-	case "identity.register.finish", "identity.login.finish":
+	case "identity.setup", "identity.login":
 		var login struct {
 			Token     string `json:"token"`
 			ExpiresAt int64  `json:"expiresAt"`
@@ -187,15 +188,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError passes on the core's error message and JSON-RPC code. The UI asks for a 2FA code
+// when a login fails with -32002.
 func writeError(w http.ResponseWriter, err error) {
+	body := map[string]any{"error": err.Error()}
 	status := http.StatusBadGateway
 	if re := (*rpcError)(nil); errors.As(err, &re) {
+		body["code"] = re.Code
 		status = http.StatusBadRequest
-		if re.Code == -32001 {
+		if re.Code == -32001 || re.Code == -32002 {
 			status = http.StatusUnauthorized
 		}
 	}
-	writeJSON(w, status, map[string]string{"error": err.Error()})
+	writeJSON(w, status, body)
 }
 
 // maxBacklog bounds the bytes queued for one stream. A client further behind is dropped and

@@ -9,8 +9,9 @@ vertical products. V1 targets code development through a web UI.
 Status: **M3**. The core runs full agent turns: event log, model router (any
 OpenAI-compatible server), MCP tools, interrupts. Every plugin runs in a bubblewrap sandbox
 built from its manifest. The code-tools plugin reads, writes, edits and searches files and
-runs commands in the workspace. The owner signs in to the web UI with a passkey, then
-chats with streamed answers and tool results, and can stop a turn.
+runs commands in the workspace. The owner signs in to the web UI with a password and an
+optional authenticator-app code, then chats with streamed answers and tool results, and
+can stop a turn.
 
 ## Layout
 
@@ -33,9 +34,24 @@ cp hermes.example.toml hermes.toml   # set your model server and workspace (a gi
 ./target/debug/hermesd plugins
 ```
 
-Open http://localhost:7878. Use `localhost`, not `127.0.0.1`, because browsers refuse
-passkeys on IP addresses. On its first start, hermesd prints a setup code. Enter it in
-the browser to register your passkey. Press Ctrl-C to stop hermesd.
+Then set up the owner:
+
+1. Open http://localhost:7878. The web channel answers only at the `origin` in
+   `hermes.toml`, so use `localhost`, not `127.0.0.1`.
+2. Enter the setup code that hermesd printed on its first start, and choose a password of
+   at least 12 characters.
+3. Optional: to also ask for a code from an authenticator app at each sign-in, open
+   **Account**, choose **Set up 2FA**, and scan the QR code.
+
+Press Ctrl-C to stop hermesd.
+
+If you lose the password or the authenticator, stop hermesd, run
+`sqlite3 .hermes/hermes.db 'DELETE FROM owner'` (the database is in your `data_dir`), and
+start hermesd again. It signs out every browser and prints a new setup code. Your sessions
+stay.
+
+The web channel serves plain HTTP on `127.0.0.1`. Before you open it from another machine,
+put it behind HTTPS, because the password would otherwise cross the network unencrypted.
 
 To run the UI from `npm run dev`, set `origin = "http://localhost:5173"` under
 `[identity]` in `hermes.toml`.

@@ -1,34 +1,13 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
-import { call, message, onSignedOut } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import { Account, CodeField, OwnerName } from "./Account";
+import { CODE_REQUIRED, CallError, call, message, onSignedOut, useAction } from "./api";
 import { Chat } from "./Chat";
 
-type Status = { registered: boolean; authenticated: boolean };
-type Ceremony<Options> = { ceremonyId: string; options: { publicKey: Options } };
+type Status = { needsSetup: boolean; totpEnabled: boolean; authenticated: boolean };
 type Session = { sessionId: string; createdAt: number };
 
 // shortcut: one fixed workspace; switch to the configured workspaces once the core lists them
 const WORKSPACE = "default";
-
-async function createPasskey(setupCode: string) {
-  const { ceremonyId, options } = await call<Ceremony<PublicKeyCredentialCreationOptionsJSON>>(
-    "identity.register.begin",
-    { setupCode },
-  );
-  const credential = (await navigator.credentials.create({
-    publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey),
-  })) as PublicKeyCredential;
-  await call("identity.register.finish", { ceremonyId, credential: credential.toJSON() });
-}
-
-async function signInWithPasskey() {
-  const { ceremonyId, options } = await call<Ceremony<PublicKeyCredentialRequestOptionsJSON>>(
-    "identity.login.begin",
-  );
-  const credential = (await navigator.credentials.get({
-    publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey),
-  })) as PublicKeyCredential;
-  await call("identity.login.finish", { ceremonyId, credential: credential.toJSON() });
-}
 
 export function App() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -49,65 +28,122 @@ export function App() {
       </main>
     );
   }
-  if (!status.authenticated) return <SignIn registered={status.registered} onDone={refresh} />;
-  return <Workspace onLogOut={refresh} />;
+  if (status.authenticated) {
+    return <Workspace totpEnabled={status.totpEnabled} onChange={refresh} />;
+  }
+  return status.needsSetup ? (
+    <Setup onDone={refresh} />
+  ) : (
+    <SignIn totpEnabled={status.totpEnabled} onDone={refresh} />
+  );
 }
 
-function SignIn({ registered, onDone }: { registered: boolean; onDone: () => void }) {
+function Setup({ onDone }: { onDone: () => void }) {
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await (registered ? signInWithPasskey() : createPasskey(code));
-      onDone();
-    } catch (err) {
-      setError(message(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const form = useAction(async () => {
+    if (password !== confirm) throw new Error("the passwords don't match");
+    await call("identity.setup", { setupCode: code, password });
+    onDone();
+  });
 
   return (
     <main className="center">
       <h1>Deified Hermes</h1>
-      <form className="signin" onSubmit={submit}>
-        {registered ? (
-          <p>Sign in with your passkey.</p>
-        ) : (
-          <>
-            <p>
-              No passkey is registered yet. Enter the setup code that hermesd printed when it
-              started, then create your passkey.
-            </p>
-            <label htmlFor="setup-code">Setup code</label>
-            <input
-              id="setup-code"
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              autoComplete="one-time-code"
-              spellCheck={false}
-              required
-              autoFocus
-            />
-          </>
-        )}
-        <button type="submit" disabled={busy}>
-          {registered ? "Sign in with passkey" : "Create passkey"}
+      <form className="signin" onSubmit={form.run}>
+        <p>
+          Set the password you will sign in with. Enter the setup code that hermesd printed when it
+          started.
+        </p>
+        <label htmlFor="setup-code">Setup code</label>
+        <input
+          id="setup-code"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          autoComplete="off"
+          spellCheck={false}
+          required
+          autoFocus
+        />
+        <OwnerName />
+        <label htmlFor="new-password">Password</label>
+        <input
+          id="new-password"
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="new-password"
+          minLength={12}
+          required
+          aria-describedby="password-rule"
+        />
+        <p id="password-rule" className="hint">
+          At least 12 characters.
+        </p>
+        <label htmlFor="confirm-password">Confirm password</label>
+        <input
+          id="confirm-password"
+          type="password"
+          value={confirm}
+          onChange={(e) => setConfirm(e.target.value)}
+          autoComplete="new-password"
+          required
+        />
+        <button type="submit" disabled={form.busy}>
+          Set password
         </button>
-        {error && <p role="alert">{error}</p>}
+        {form.error && <p role="alert">{form.error}</p>}
       </form>
     </main>
   );
 }
 
-function Workspace({ onLogOut }: { onLogOut: () => void }) {
+function SignIn({ totpEnabled, onDone }: { totpEnabled: boolean; onDone: () => void }) {
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  // 2FA was turned on after this page asked; the core asks for the code instead.
+  const [asked, setAsked] = useState(false);
+  const needsCode = totpEnabled || asked;
+  const form = useAction(async () => {
+    try {
+      await call("identity.login", needsCode ? { password, totp: code } : { password });
+      onDone();
+    } catch (err) {
+      if (err instanceof CallError && err.code === CODE_REQUIRED) setAsked(true);
+      throw err;
+    }
+  });
+
+  return (
+    <main className="center">
+      <h1>Deified Hermes</h1>
+      <form className="signin" onSubmit={form.run}>
+        <OwnerName />
+        <label htmlFor="password">Password</label>
+        <input
+          id="password"
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="current-password"
+          required
+          autoFocus
+        />
+        {needsCode && <CodeField id="totp" value={code} onChange={setCode} autoFocus={asked} />}
+        <button type="submit" disabled={form.busy}>
+          Sign in
+        </button>
+        {form.error && <p role="alert">{form.error}</p>}
+      </form>
+    </main>
+  );
+}
+
+function Workspace({ totpEnabled, onChange }: { totpEnabled: boolean; onChange: () => void }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
+  const [account, setAccount] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -117,13 +153,18 @@ function Workspace({ onLogOut }: { onLogOut: () => void }) {
     }, (e) => setError(message(e)));
   }, []);
 
+  function open(sessionId: string) {
+    setCurrent(sessionId);
+    setAccount(false);
+  }
+
   async function newSession() {
     try {
       const { sessionId } = await call<{ sessionId: string }>("session.create", {
         workspaceId: WORKSPACE,
       });
       setSessions((s) => [{ sessionId, createdAt: Date.now() }, ...s]);
-      setCurrent(sessionId);
+      open(sessionId);
     } catch (e) {
       setError(message(e));
     }
@@ -131,16 +172,21 @@ function Workspace({ onLogOut }: { onLogOut: () => void }) {
 
   async function logOut() {
     await call("identity.logout").catch(() => {});
-    onLogOut();
+    onChange();
   }
 
   return (
     <div className="layout">
       <header>
         <h1>Deified Hermes</h1>
-        <button type="button" onClick={logOut}>
-          Log out
-        </button>
+        <div>
+          <button type="button" aria-pressed={account} onClick={() => setAccount((a) => !a)}>
+            Account
+          </button>{" "}
+          <button type="button" onClick={logOut}>
+            Log out
+          </button>
+        </div>
       </header>
       <nav aria-label="Sessions">
         <button type="button" onClick={newSession}>
@@ -152,7 +198,7 @@ function Workspace({ onLogOut }: { onLogOut: () => void }) {
               <button
                 type="button"
                 aria-current={s.sessionId === current ? "page" : undefined}
-                onClick={() => setCurrent(s.sessionId)}
+                onClick={() => open(s.sessionId)}
               >
                 {new Date(s.createdAt).toLocaleString()}
               </button>
@@ -161,7 +207,9 @@ function Workspace({ onLogOut }: { onLogOut: () => void }) {
         </ul>
         {error && <p role="alert">{error}</p>}
       </nav>
-      {current ? (
+      {account ? (
+        <Account totpEnabled={totpEnabled} onChange={onChange} />
+      ) : current ? (
         <Chat key={current} sessionId={current} />
       ) : (
         <main className="center">

@@ -20,18 +20,16 @@ pub struct Config {
     pub identity: IdentityConfig,
 }
 
-/// The WebAuthn relying party. Browsers refuse IP addresses as RP IDs, so the UI must be opened at `origin`.
+/// Where the owner opens the UI. The web channel serves only `origin`'s host.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdentityConfig {
-    pub rp_id: String,
     pub origin: String,
 }
 
 impl Default for IdentityConfig {
     fn default() -> Self {
         Self {
-            rp_id: "localhost".into(),
             origin: "http://localhost:7878".into(),
         }
     }
