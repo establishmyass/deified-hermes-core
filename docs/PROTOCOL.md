@@ -93,11 +93,11 @@ JSON through unchanged. `options` is `{publicKey}`, and `publicKey` is ready for
 ```
 
 `seq` is the event-log sequence number. A channel that reconnects resubscribes with
-the last `seq` it saw. The stored events come in the `events.subscribe` reply, so a live
-event can't overtake them, but a live event may arrive before that reply or repeat one in
-it: skip any `seq` already seen. `expiresAt` is when the token's login ends; a channel
-ends the stream then, and at `identity.logout`. Delta events are streamed live but never stored, so they have
-`"seq": null` and are not replayed; the `message.completed` that follows carries the
+the last `seq` it saw. The stored events come in the `events.subscribe` reply. Live events
+can arrive before that reply, so hold them until the reply's events are out, and skip any
+`seq` already seen. `expiresAt` is when the token's login ends; a channel ends the stream
+then, and at `identity.logout`. Delta events are streamed live but never stored, so they
+have `"seq": null` and are not replayed; the `message.completed` that follows carries the
 full text.
 
 | Type | Stored | `data` |
