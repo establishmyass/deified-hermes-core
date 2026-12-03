@@ -52,7 +52,7 @@ multi-user support needs no migration.
  ┌────▼─────────────┐
  │ web channel (Go) │  channel plugin: serves the UI, handles login, relays events
  └────┬─────────────┘
-      │  plugin protocol (JSON-RPC over unix socket)
+      │  plugin protocol (JSON-RPC over stdio)
  ┌────▼──────────────────────────────────────────────┐
  │ core daemon (Rust)                                │
  │  identity · policy/capabilities · event log       │
@@ -100,7 +100,7 @@ Third-party MCP servers in any language can be mounted as tool plugins.
 - **Channels and hooks**: a small JSON-RPC protocol over the same transport. Channels
   submit input and subscribe to the event stream. Hooks answer calls at the loop's hook
   points.
-- Manifest: `plugin.toml` with id, version, kind (`tool` / `channel` / `hook`), command,
+- Manifest: `plugin.toml` with id, version, kind (`tool` / `channel` / `hook`), command, config,
   and capabilities.
 
 ### Isolation (Linux, V1)

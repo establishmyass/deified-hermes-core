@@ -1,0 +1,11 @@
+id = "hermes.web"
+version = "0.1.0"
+kind = "channel"
+command = ["./hermes-web"]
+
+[capabilities]
+network = ["listen:127.0.0.1:7878"]
+
+[config]
+listen = "127.0.0.1:7878"
+ui_dir = "ui/dist"

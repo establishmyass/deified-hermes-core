@@ -1,0 +1,9 @@
+id = "hermes.code-tools"
+version = "0.1.0"
+kind = "tool"
+# shortcut: points at the dev build, replace when packaging lands
+command = ["../../target/debug/hermes-code-tools"]
+
+[capabilities]
+fs = [{ path = "$WORKSPACE", access = "rw" }]
+exec = true
