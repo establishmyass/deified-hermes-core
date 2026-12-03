@@ -129,6 +129,8 @@ func (p *plugin) handle(m message) (any, *rpcError) {
 			"protocolVersion": protocol,
 			"kind":            "channel",
 			"info":            map[string]string{"name": "hermes-web", "version": "0.1.0"},
+			// What it bound, so the core can tell whether other machines can reach the setup page.
+			"listen": ln.Addr().String(),
 		}, nil
 	case "initialized":
 		if p.srv != nil {

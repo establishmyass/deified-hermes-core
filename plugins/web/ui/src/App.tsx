@@ -1,9 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { Account, CodeField, OwnerName } from "./Account";
-import { CODE_REQUIRED, CallError, call, message, onSignedOut, useAction } from "./api";
+import { Account, CodeField } from "./Account";
+import { CODE_REQUIRED, CODE_USED, CallError, call, message, onSignedOut, useAction } from "./api";
 import { Chat } from "./Chat";
 
-type Status = { needsSetup: boolean; totpEnabled: boolean; authenticated: boolean };
+type Status = {
+  needsSetup: boolean;
+  needsSetupCode: boolean;
+  totpEnabled: boolean;
+  authenticated: boolean;
+  /** Set while authenticated. */
+  username: string | null;
+};
 type Session = { sessionId: string; createdAt: number };
 
 // shortcut: one fixed workspace; switch to the configured workspaces once the core lists them
@@ -29,22 +36,45 @@ export function App() {
     );
   }
   if (status.authenticated) {
-    return <Workspace totpEnabled={status.totpEnabled} onChange={refresh} />;
+    return (
+      <Workspace username={status.username ?? ""} totpEnabled={status.totpEnabled} onChange={refresh} />
+    );
   }
   return status.needsSetup ? (
-    <Setup onDone={refresh} />
+    <Setup needsCode={status.needsSetupCode} onDone={refresh} />
   ) : (
     <SignIn totpEnabled={status.totpEnabled} onDone={refresh} />
   );
 }
 
-function Setup({ onDone }: { onDone: () => void }) {
+function UsernameField(props: { value: string; onChange: (username: string) => void }) {
+  return (
+    <>
+      <label htmlFor="username">Username</label>
+      <input
+        id="username"
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+        autoComplete="username"
+        autoCapitalize="none"
+        spellCheck={false}
+        maxLength={64}
+        required
+        autoFocus
+      />
+    </>
+  );
+}
+
+function Setup({ needsCode, onDone }: { needsCode: boolean; onDone: () => void }) {
   const [code, setCode] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const form = useAction(async () => {
     if (password !== confirm) throw new Error("the passwords don't match");
-    await call("identity.setup", { setupCode: code, password });
+    // An empty setupCode, as when the field isn't shown, is ignored unless the core needs one.
+    await call("identity.setup", { setupCode: code, username, password });
     onDone();
   });
 
@@ -52,21 +82,26 @@ function Setup({ onDone }: { onDone: () => void }) {
     <main className="center">
       <h1>Deified Hermes</h1>
       <form className="signin" onSubmit={form.run}>
-        <p>
-          Set the password you will sign in with. Enter the setup code that hermesd printed when it
-          started.
-        </p>
-        <label htmlFor="setup-code">Setup code</label>
-        <input
-          id="setup-code"
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
-          autoComplete="off"
-          spellCheck={false}
-          required
-          autoFocus
-        />
-        <OwnerName />
+        <p>Create the account you will sign in with.</p>
+        <UsernameField value={username} onChange={setUsername} />
+        {needsCode && (
+          <>
+            <label htmlFor="setup-code">Setup code</label>
+            <input
+              id="setup-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              required
+              aria-describedby="setup-code-hint"
+            />
+            <p id="setup-code-hint" className="hint">
+              hermesd printed it when it started. Other machines can reach this page, so it proves the
+              account is yours.
+            </p>
+          </>
+        )}
         <label htmlFor="new-password">Password</label>
         <input
           id="new-password"
@@ -91,7 +126,7 @@ function Setup({ onDone }: { onDone: () => void }) {
           required
         />
         <button type="submit" disabled={form.busy}>
-          Set password
+          Create account
         </button>
         {form.error && <p role="alert">{form.error}</p>}
       </form>
@@ -100,6 +135,7 @@ function Setup({ onDone }: { onDone: () => void }) {
 }
 
 function SignIn({ totpEnabled, onDone }: { totpEnabled: boolean; onDone: () => void }) {
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   // 2FA was turned on after this page asked; the core asks for the code instead.
@@ -107,19 +143,20 @@ function SignIn({ totpEnabled, onDone }: { totpEnabled: boolean; onDone: () => v
   const needsCode = totpEnabled || asked;
   const form = useAction(async () => {
     try {
-      await call("identity.login", needsCode ? { password, totp: code } : { password });
+      await call("identity.login", needsCode ? { username, password, totp: code } : { username, password });
       onDone();
     } catch (err) {
       if (err instanceof CallError && err.code === CODE_REQUIRED) setAsked(true);
       throw err;
     }
   });
+  const codeError = form.code === CODE_USED ? form.error : "";
 
   return (
     <main className="center">
       <h1>Deified Hermes</h1>
       <form className="signin" onSubmit={form.run}>
-        <OwnerName />
+        <UsernameField value={username} onChange={setUsername} />
         <label htmlFor="password">Password</label>
         <input
           id="password"
@@ -128,19 +165,21 @@ function SignIn({ totpEnabled, onDone }: { totpEnabled: boolean; onDone: () => v
           onChange={(e) => setPassword(e.target.value)}
           autoComplete="current-password"
           required
-          autoFocus
         />
-        {needsCode && <CodeField id="totp" value={code} onChange={setCode} autoFocus={asked} />}
+        {needsCode && (
+          <CodeField id="totp" value={code} onChange={setCode} autoFocus={asked} error={codeError} />
+        )}
         <button type="submit" disabled={form.busy}>
           Sign in
         </button>
-        {form.error && <p role="alert">{form.error}</p>}
+        {form.error && !codeError && <p role="alert">{form.error}</p>}
       </form>
     </main>
   );
 }
 
-function Workspace({ totpEnabled, onChange }: { totpEnabled: boolean; onChange: () => void }) {
+function Workspace(props: { username: string; totpEnabled: boolean; onChange: () => void }) {
+  const { totpEnabled, onChange } = props;
   const [sessions, setSessions] = useState<Session[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [account, setAccount] = useState(false);
@@ -208,7 +247,7 @@ function Workspace({ totpEnabled, onChange }: { totpEnabled: boolean; onChange: 
         {error && <p role="alert">{error}</p>}
       </nav>
       {account ? (
-        <Account totpEnabled={totpEnabled} onChange={onChange} />
+        <Account username={props.username} totpEnabled={totpEnabled} onChange={onChange} />
       ) : current ? (
         <Chat key={current} sessionId={current} />
       ) : (

@@ -148,7 +148,7 @@ async fn start_core(base_url: &str, model: &str) -> (Channel, UnboundedReceiver<
     ))
     .unwrap();
     let store = Store::open_in_memory().unwrap();
-    let identity = Arc::new(Identity::new(&store).unwrap());
+    let identity = Arc::new(Identity::new(&store, true).unwrap());
     let agent = Agent::new(store, Router::new(&cfg).unwrap(), echo_tool().await);
     let token = identity.issue_login(agent.store(), "owner").unwrap().token;
     let ((core_side, core_in), (peer, rx)) = pipe();
@@ -414,25 +414,17 @@ async fn calls_need_a_login() {
     let unauthenticated = |r: anyhow::Result<Value>| r.unwrap_err().to_string().contains("-32001");
     assert_eq!(
         req(&ch, "identity.status", json!({})).await.unwrap(),
-        json!({"needsSetup": true, "totpEnabled": false, "authenticated": true})
+        json!({"needsSetup": true, "needsSetupCode": true, "totpEnabled": false,
+               "authenticated": true, "username": null})
     );
-    // Logging in needs a password, and setting it needs the setup code.
+    // Logging in needs an account, and creating it needs the setup code here.
+    let account = json!({"username": "ada", "password": "correct horse battery"});
     assert!(unauthenticated(
-        req(
-            &ch,
-            "identity.login",
-            json!({"password": "correct horse battery"})
-        )
-        .await
+        req(&ch, "identity.login", account.clone()).await
     ));
-    assert!(unauthenticated(
-        req(
-            &ch,
-            "identity.setup",
-            json!({"setupCode": "nope", "password": "correct horse battery"})
-        )
-        .await
-    ));
+    let mut setup = account;
+    setup["setupCode"] = "nope".into();
+    assert!(unauthenticated(req(&ch, "identity.setup", setup).await));
 
     req(&ch, "identity.logout", json!({})).await.unwrap();
     assert!(unauthenticated(
@@ -441,6 +433,7 @@ async fn calls_need_a_login() {
     ch.token = "forged".into();
     // Every method but identity.{status,setup,login,logout} needs a login, 2FA changes included.
     for method in [
+        "identity.logout.all",
         "session.create",
         "session.list",
         "turn.submit",

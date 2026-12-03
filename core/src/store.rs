@@ -1,4 +1,4 @@
-//! Append-only event log, sessions, and the owner's password, 2FA secret and logins, in SQLite.
+//! Append-only event log, sessions, and the owner's account, 2FA secret and logins, in SQLite.
 //! The log is the source of truth for history.
 
 use anyhow::{Result, bail};
@@ -31,6 +31,7 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TABLE IF NOT EXISTS owner (
     id            INTEGER PRIMARY KEY CHECK (id = 1),  -- V1 has one owner
+    username      TEXT NOT NULL,                       -- as typed at setup; matched ignoring case
     password_hash TEXT NOT NULL,                       -- argon2id, as a PHC string
     totp_secret   BLOB,                                -- NULL while 2FA is off
     totp_step     INTEGER NOT NULL DEFAULT 0           -- the last 30 s step whose code was accepted
@@ -79,6 +80,18 @@ impl Store {
 
     fn init(db: Connection) -> Result<Self> {
         db.execute_batch(SCHEMA)?;
+        // An owner from before usernames (79f7761) signs in as "owner".
+        let named: bool = db.query_row(
+            "SELECT count(*) FROM pragma_table_info('owner') WHERE name = 'username'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !named {
+            db.execute(
+                "ALTER TABLE owner ADD COLUMN username TEXT NOT NULL DEFAULT 'owner'",
+                [],
+            )?;
+        }
         // No turn runs before the store opens, so a turn the log shows unended belonged to a
         // hermesd that stopped mid-turn. Ending it lets the session take new turns; a second open adds nothing.
         db.execute(
@@ -186,10 +199,13 @@ impl Store {
     }
 }
 
-/// The owner's password hash and 2FA secret.
+/// The owner's account and 2FA state.
 pub struct Owner {
+    pub username: String,
     pub password_hash: String,
     pub totp_secret: Option<Vec<u8>>,
+    /// The last TOTP time step whose code was accepted.
+    pub totp_step: i64,
 }
 
 /// The owner and logins. The logic lives in `identity.rs`.
@@ -199,12 +215,14 @@ impl Store {
         let db = self.db.lock().unwrap();
         Ok(db
             .query_row(
-                "SELECT password_hash, totp_secret FROM owner WHERE id = 1",
+                "SELECT username, password_hash, totp_secret, totp_step FROM owner WHERE id = 1",
                 [],
                 |r| {
                     Ok(Owner {
-                        password_hash: r.get(0)?,
-                        totp_secret: r.get(1)?,
+                        username: r.get(0)?,
+                        password_hash: r.get(1)?,
+                        totp_secret: r.get(2)?,
+                        totp_step: r.get(3)?,
                     })
                 },
             )
@@ -212,10 +230,10 @@ impl Store {
     }
 
     /// Fails if the owner exists already.
-    pub fn create_owner(&self, password_hash: &str) -> Result<()> {
+    pub fn create_owner(&self, username: &str, password_hash: &str) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "INSERT INTO owner (id, password_hash) VALUES (1, ?1)",
-            [password_hash],
+            "INSERT INTO owner (id, username, password_hash) VALUES (1, ?1, ?2)",
+            [username, password_hash],
         )?;
         Ok(())
     }
@@ -225,7 +243,14 @@ impl Store {
         self.db
             .lock()
             .unwrap()
-            .execute("UPDATE owner SET totp_secret = ?1 WHERE id = 1", [secret])?;
+            // Turning 2FA off resets the replay guard, so the next key's first code isn't refused
+            // as already used. Turning it on keeps the step the confirming code just spent.
+            .execute(
+                "UPDATE owner SET totp_secret = ?1,
+                     totp_step = CASE WHEN ?1 IS NULL THEN 0 ELSE totp_step END
+                 WHERE id = 1",
+                [secret],
+            )?;
         Ok(())
     }
 
@@ -267,8 +292,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn remove_logins(&self) -> Result<()> {
-        self.db.lock().unwrap().execute("DELETE FROM logins", [])?;
+    /// Removes every login but the one whose token hash is `except`, if given.
+    pub fn remove_logins(&self, except: Option<&[u8]>) -> Result<()> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM logins WHERE token_hash IS NOT ?1", [except])?;
         Ok(())
     }
 }
@@ -374,5 +403,27 @@ mod tests {
         for f in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{f}", path.display()));
         }
+    }
+
+    #[test]
+    fn an_owner_from_before_usernames_is_named_owner() {
+        // The owner table as 79f7761 created it.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE owner (id INTEGER PRIMARY KEY CHECK (id = 1), password_hash TEXT NOT NULL,
+                 totp_secret BLOB, totp_step INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO owner (id, password_hash, totp_step) VALUES (1, 'hash', 7);",
+        )
+        .unwrap();
+        let s = Store::init(db).unwrap();
+        let owner = s.owner().unwrap().unwrap();
+        assert_eq!(
+            (
+                owner.username.as_str(),
+                owner.password_hash.as_str(),
+                owner.totp_step
+            ),
+            ("owner", "hash", 7)
+        );
     }
 }

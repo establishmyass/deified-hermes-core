@@ -56,7 +56,8 @@ impl PluginProcess {
     }
 
     /// Runs the handshake for the plugin's kind. `origin` is where the owner signs in (hermes/0 only).
-    pub async fn initialize(&self, p: &Plugin, origin: &str) -> Result<()> {
+    /// Returns a hermes/0 plugin's initialize reply; Null for an MCP server.
+    pub async fn initialize(&self, p: &Plugin, origin: &str) -> Result<Value> {
         if p.manifest.kind == Kind::Tool {
             let r = self
                 .request(
@@ -69,7 +70,8 @@ impl PluginProcess {
                 r["protocolVersion"].is_string(),
                 "MCP initialize: no protocolVersion"
             );
-            return self.peer.notify("notifications/initialized", json!({}));
+            self.peer.notify("notifications/initialized", json!({}))?;
+            return Ok(Value::Null);
         }
         let r = self
             .request(
@@ -88,7 +90,8 @@ impl PluginProcess {
             r["kind"],
             p.manifest.kind.as_str()
         );
-        self.peer.notify("initialized", json!({}))
+        self.peer.notify("initialized", json!({}))?;
+        Ok(r)
     }
 
     /// Closes stdin and waits up to 5 s for exit, then kills.

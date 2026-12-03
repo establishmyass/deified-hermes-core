@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -31,6 +32,19 @@ func TestInitialize(t *testing.T) {
 	defer p.ln.Close()
 	if got := res.(map[string]any)["kind"]; got != "channel" {
 		t.Fatalf("kind = %v", got)
+	}
+	// The core decides from this whether creating the account needs a setup code.
+	if got := res.(map[string]any)["listen"]; got != p.ln.Addr().String() || !strings.HasPrefix(p.ln.Addr().String(), "127.0.0.1:") {
+		t.Fatalf("listen = %v, bound %v", got, p.ln.Addr())
+	}
+	everywhere := &plugin{}
+	res, err = everywhere.handle(initReq(protocol, ":0", origin))
+	if err != nil {
+		t.Fatal(err.Message)
+	}
+	defer everywhere.ln.Close()
+	if got := res.(map[string]any)["listen"]; got != everywhere.ln.Addr().String() || strings.HasPrefix(got.(string), "127.") {
+		t.Fatalf("listening on every address reported %v", got)
 	}
 	if p.origin.String() != origin {
 		t.Fatalf("origin = %v", p.origin)
