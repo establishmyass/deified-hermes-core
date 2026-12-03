@@ -1,6 +1,11 @@
 # Copy to hermes.toml and adjust.
 data_dir = ".hermes"
 
+# The git repository the agent works in (workspace id "default"). Plugins reach it only
+# through `$WORKSPACE` grants. Not this checkout: the agent could rewrite programs you later
+# run outside the sandbox, like hermesd itself.
+workspace = "/path/to/your/repo"
+
 # A local OpenAI-compatible server (ingine, vLLM, llama.cpp, …).
 [[providers]]
 id = "local"

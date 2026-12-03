@@ -18,6 +18,10 @@ step "ui: install, typecheck, build"
 
 step "e2e: core starts and handshakes every plugin"
 cargo build --workspace
-./target/debug/hermesd --check --config hermes.example.toml plugins
+ws=$(mktemp -d)
+trap 'rm -rf "$ws"' EXIT
+git init -q "$ws/repo"
+sed "s|^workspace = .*|workspace = \"$ws/repo\"|" hermes.example.toml > "$ws/hermes.toml"
+./target/debug/hermesd --check --config "$ws/hermes.toml" plugins
 
 printf '\nall checks passed\n'

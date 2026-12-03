@@ -2,8 +2,10 @@ id = "hermes.code-tools"
 version = "0.1.0"
 kind = "tool"
 # shortcut: points at the dev build, replace when packaging lands
-command = ["../../target/debug/hermes-code-tools"]
+command = ["../../target/debug/hermes-code-tools", "$WORKSPACE"]
 
 [capabilities]
-fs = [{ path = "$WORKSPACE", access = "rw" }]
+# .git stays read-only: hooks or config written there would run outside the sandbox the next
+# time the owner uses git. Later grants override earlier ones.
+fs = [{ path = "$WORKSPACE", access = "rw" }, { path = "$WORKSPACE/.git", access = "r" }]
 exec = true

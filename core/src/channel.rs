@@ -1,6 +1,6 @@
 //! Serves the hermes/0 channel methods (docs/PROTOCOL.md) to one connected channel plugin.
 
-use crate::agent::{Agent, OWNER};
+use crate::agent::{Agent, OWNER, WORKSPACE};
 use crate::peer::{Incoming, Peer, RpcError};
 use crate::store::Event;
 use anyhow::Result;
@@ -94,9 +94,13 @@ fn handle(
     let store = agent.store();
     match method {
         "session.create" => {
-            let id = store
-                .create_session(OWNER, str_param(params, "workspaceId")?)
-                .map_err(RpcError::failed)?;
+            let ws = str_param(params, "workspaceId")?;
+            if ws != WORKSPACE {
+                return Err(RpcError::invalid_params(format!(
+                    "unknown workspace {ws:?}; the only one is {WORKSPACE:?}"
+                )));
+            }
+            let id = store.create_session(OWNER, ws).map_err(RpcError::failed)?;
             Ok(json!({"sessionId": id}))
         }
         "session.list" => {

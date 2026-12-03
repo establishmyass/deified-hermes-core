@@ -19,4 +19,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: plugins/web/ui/package-lock.json
+      # Plugins run under bubblewrap; Ubuntu's AppArmor blocks the user namespaces it needs.
+      - run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/check.sh

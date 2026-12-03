@@ -321,7 +321,10 @@ dependencies = [
 name = "hermes-code-tools"
 version = "0.1.0"
 dependencies = [
+ "hermes-core",
+ "libc",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

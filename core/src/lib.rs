@@ -7,5 +7,6 @@ pub mod manifest;
 pub mod model;
 pub mod peer;
 pub mod plugin;
+pub mod sandbox;
 pub mod store;
 pub mod tools;

@@ -33,7 +33,6 @@ pub enum Access {
 #[serde(deny_unknown_fields)]
 pub struct FsGrant {
     pub path: String,
-    #[allow(dead_code, reason = "enforced by the sandbox in M2")]
     pub access: Access,
 }
 
@@ -45,7 +44,10 @@ pub struct Capabilities {
     #[serde(default)]
     pub network: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code, reason = "enforced by the sandbox in M2")]
+    #[allow(
+        dead_code,
+        reason = "declared only: enforcing it needs seccomp, not in V1"
+    )]
     pub exec: bool,
     #[serde(default)]
     pub secrets: Vec<String>,
